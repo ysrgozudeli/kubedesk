@@ -2051,7 +2051,7 @@ public class MainView extends BorderPane {
             restartPod.setVisible(isPod && isControlledPod(row.getItem()));
             // Disable mutating actions the user isn't allowed to perform (RBAC-aware).
             String g = currentKind.apiGroup(), r = currentKind.resource();
-            delete.setVisible(!currentKind.crdBacked()); // CRD-backed kinds are read-only for now
+            delete.setVisible(currentKind.deletable()); // other CRD-backed kinds are read-only for now
             delete.setDisable(!currentPermissions.can(g, r, "delete"));
             restartPod.setDisable(!currentPermissions.can(g, r, "delete"));
             boolean canPatch = currentPermissions.can(g, r, "patch")
@@ -3748,7 +3748,7 @@ public class MainView extends BorderPane {
         delete.getStyleClass().add("danger-item");
         delete.setOnAction(e -> deleteAction(kind, name));
         delete.setDisable(!currentPermissions.can(g, r, "delete"));
-        if (kind.crdBacked()) { // read-only kinds: no Delete
+        if (!kind.deletable()) { // read-only kinds: no Delete
             detailsActionsBtn.getItems().addAll(copyName, copyYaml);
         } else {
             detailsActionsBtn.getItems().addAll(copyName, copyYaml, new SeparatorMenuItem(), delete);
@@ -3777,7 +3777,10 @@ public class MainView extends BorderPane {
                 "Delete \"" + name + "\""
                         + (kind.namespaced() ? " in namespace \"" + ns + "\"" : "") + "?\n\n"
                         + "This cannot be undone. (If it's managed by a controller, a replacement "
-                        + "may be created automatically.)");
+                        + "may be created automatically.)"
+                        + (kind == ResourceKind.SEALEDSECRETS
+                        ? "\n\nThe Secret the controller unsealed from it is normally deleted too "
+                        + "(unless it already existed before this SealedSecret)." : ""));
         if (!ok) {
             return;
         }
@@ -7858,7 +7861,7 @@ public class MainView extends BorderPane {
         MenuItem delete = new MenuItem("Delete");
         delete.getStyleClass().add("danger-item");
         delete.setOnAction(e -> deleteAction(kind, name));
-        if (kind.crdBacked()) {
+        if (!kind.deletable()) {
             menu.getItems().addAll(copyName, copyYaml);
         } else {
             menu.getItems().addAll(copyName, copyYaml, new SeparatorMenuItem(), delete);

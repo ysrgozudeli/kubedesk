@@ -67,6 +67,11 @@ public enum ResourceKind {
         return crdBacked;
     }
 
+    /** Whether KubeDesk offers Delete: all built-in kinds, plus SealedSecrets (which it can also create). */
+    public boolean deletable() {
+        return !crdBacked || this == SEALEDSECRETS;
+    }
+
     /** The CRD descriptor for a {@link #crdBacked()} kind; null otherwise. */
     public com.kubedesk.service.crd.CrdKind crd() {
         return crdBacked ? com.kubedesk.service.crd.CrdModules.forKind(this) : null;

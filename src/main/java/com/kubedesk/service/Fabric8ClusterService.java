@@ -1053,7 +1053,8 @@ public class Fabric8ClusterService implements ClusterService {
                 case CRONJOBS -> client.batch().v1().cronjobs().inNamespace(namespace).withName(name).delete();
                 case SERVICES -> client.services().inNamespace(namespace).withName(name).delete();
                 case INGRESSES -> client.network().v1().ingresses().inNamespace(namespace).withName(name).delete();
-                case GATEWAYCLASSES, GATEWAYS, HTTPROUTES, GRPCROUTES, SEALEDSECRETS,
+                case SEALEDSECRETS -> com.kubedesk.service.crd.CrdSupport.delete(client, kind.crd(), namespace, name);
+                case GATEWAYCLASSES, GATEWAYS, HTTPROUTES, GRPCROUTES,
                 CERTIFICATES, CERTIFICATEREQUESTS, ISSUERS, CLUSTERISSUERS,
                 EXTERNALSECRETS, SECRETSTORES, CLUSTERSECRETSTORES ->
                         throw new ClusterException(kind.label() + " are read-only in KubeDesk.");
@@ -2692,13 +2693,16 @@ public class Fabric8ClusterService implements ClusterService {
     }
 
     private ResourceData secrets(KubernetesClient client, String namespace) {
-        List<String> columns = List.of("Name", "Type", "Data", "Age");
+        List<String> columns = List.of("Name", "Type", "Data", "Managed by", "Age");
         List<List<String>> rows = new ArrayList<>();
         for (Secret s : client.secrets().inNamespace(namespace).list().getItems()) {
             String type = s.getType() != null ? s.getType() : "Opaque";
             int keys = s.getData() != null ? s.getData().size() : 0;
+            // Secrets unsealed by the Sealed Secrets controller carry an owner reference to their SealedSecret.
+            boolean sealed = s.getMetadata().getOwnerReferences() != null
+                    && s.getMetadata().getOwnerReferences().stream().anyMatch(o -> "SealedSecret".equals(o.getKind()));
             rows.add(List.of(s.getMetadata().getName(), type, String.valueOf(keys),
-                    age(s.getMetadata().getCreationTimestamp())));
+                    sealed ? "🔒 SealedSecret" : "", age(s.getMetadata().getCreationTimestamp())));
         }
         return new ResourceData(columns, rows);
     }

@@ -96,6 +96,16 @@ public final class CrdSupport {
         return kind.namespaced() ? op.inNamespace(namespace).withName(name).get() : op.withName(name).get();
     }
 
+    /** Delete one object of a CRD kind (only used for the kinds KubeDesk allows deleting). */
+    public static void delete(KubernetesClient client, CrdKind kind, String namespace, String name) {
+        var op = op(client, kind);
+        if (kind.namespaced()) {
+            op.inNamespace(namespace).withName(name).delete();
+        } else {
+            op.withName(name).delete();
+        }
+    }
+
     /**
      * Whether the object exists. Any error (RBAC, API hiccup) counts as "exists", so we never claim an
      * object is missing when we simply couldn't check.

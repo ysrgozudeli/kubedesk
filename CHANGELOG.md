@@ -3,6 +3,15 @@
 All notable changes to KubeDesk are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.30.2] - 2026-11-30
+
+### Added
+- **Delete a SealedSecret.** SealedSecrets now have Delete in the row, details and right-click menus (still
+  RBAC-aware). The confirmation notes that the Secret the controller unsealed from it is normally removed too.
+  The other CRD-backed kinds stay read-only.
+- **"Managed by" column on Secrets.** Secrets created by the Sealed Secrets controller (they carry an owner
+  reference to their SealedSecret) are marked `🔒 SealedSecret`, so the pair is easy to tell apart.
+
 ## [1.30.1] - 2026-11-27
 
 ### Added
