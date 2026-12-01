@@ -3,6 +3,21 @@
 All notable changes to KubeDesk are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.31.0] - 2026-12-01
+
+### Added
+- **Multi-namespace view.** The new ☰ button next to the Namespace box lets you tick several namespaces and see
+  them combined (like All namespaces, restricted to your pick). Works for the lists and Helm releases.
+- **Richer Overview tab.** Kind-specific details (replicas, strategy, ports, node/IPs), condition chips,
+  per-container cards (image, resources, probes, restarts, state), labels, annotations, owner, the pods of a
+  workload as links, and recent events — each section with a copy button. A namespace chip in the details header.
+
+### Changed
+- **Actions are bound to the row's own namespace.** Delete, restart, scale, port-forward, seal, YAML, logs,
+  shell and rollback now use a resource reference captured at click time, so in the combined views (and after
+  changing the selector) they can never act on a different namespace than the row you chose. All-namespaces
+  rows now have the full action menu instead of a read-only one.
+
 ## [1.30.3] - 2026-12-01
 
 ### Added

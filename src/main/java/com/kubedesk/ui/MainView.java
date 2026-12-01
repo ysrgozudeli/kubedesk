@@ -26,6 +26,7 @@ import com.kubedesk.service.Dtos.HealthSummary;
 import com.kubedesk.service.Dtos.ResourceData;
 import com.kubedesk.service.Dtos.WorkloadRef;
 import com.kubedesk.service.ResourceKind;
+import com.kubedesk.service.ResourceRef;
 import com.kubedesk.service.SealedSecrets;
 import java.security.interfaces.RSAPublicKey;
 import java.util.LinkedHashMap;
@@ -260,6 +261,12 @@ public class MainView extends BorderPane {
     private final Label detailsSubtitle = new Label();
     private final MenuButton detailsActionsBtn = new MenuButton("Actions");
     private final VBox overviewBox = new VBox(6);
+    /** Overview sections filled after the fetch: metadata (labels, owner, …) and recent events. */
+    private final VBox overviewMeta = new VBox(10);
+    private final VBox overviewEvents = new VBox(6);
+    private final VBox overviewPods = new VBox(6);
+    /** Namespace chip in the details header, so you always see where you are acting. */
+    private final Label detailsNsChip = new Label();
     private final TextArea yamlArea = new TextArea();
     private final TabPane detailsTabs = new TabPane();
     private final TextArea eventsArea = new TextArea();
@@ -351,6 +358,8 @@ public class MainView extends BorderPane {
     private String lastScriptCommand = "python3 -";
     /** Name + kind of the resource currently shown in the details panel (for YAML reload/logs). */
     private String currentDetailName;
+    /** Identity (incl. namespace) of the resource shown in the details pane; null when none. */
+    private ResourceRef detailRef;
     private ResourceKind detailKind = ResourceKind.PODS;
 
     private ResourceKind currentKind = ResourceKind.PODS;
@@ -366,7 +375,8 @@ public class MainView extends BorderPane {
     private final Label filterBarLabel = new Label();
 
     // "Search all listed namespaces" mode: a sentinel entry in the namespace dropdown. In this mode
-    // the table gains a leading Namespace column, is read-only (view YAML only), and has no live watch.
+    // the table gains a leading Namespace column and has no live watch; row actions use the row's own
+    // namespace (see refOf).
     private static final String ALL_NAMESPACES = "✿ All namespaces";
 
     /** Editable sample pasted into the "Paste a Secret YAML" box by "Insert example". */
@@ -382,6 +392,8 @@ public class MainView extends BorderPane {
               password: s3cr3t
             """;
     private final BooleanProperty allNsMode = new SimpleBooleanProperty(false);
+    /** A hand-picked subset of namespaces (2+), or null. Behaves like all-namespaces mode, restricted to these. */
+    private List<String> nsSubset;
 
     // Proactive RBAC awareness: what the user can do in the current namespace (fail-open by default).
     private Permissions currentPermissions = Permissions.unknown();
@@ -925,7 +937,11 @@ public class MainView extends BorderPane {
         // Label+combo pairs grouped so a wrap never splits a label from its control.
         HBox ctxGroup = new HBox(6, new Label("Context:"), contextBox);
         ctxGroup.setAlignment(Pos.CENTER_LEFT);
-        HBox nsGroup = new HBox(6, new Label("Namespace:"), namespaceBox);
+        Button nsMulti = new Button("☰");
+        nsMulti.getStyleClass().add("icon-button");
+        nsMulti.setTooltip(new Tooltip("Select several namespaces (combined view)"));
+        nsMulti.setOnAction(e -> pickNamespaces());
+        HBox nsGroup = new HBox(6, new Label("Namespace:"), namespaceBox, nsMulti);
         nsGroup.setAlignment(Pos.CENTER_LEFT);
 
         // Left: cluster identity + selectors (a FlowPane so they wrap on a narrow window instead of
@@ -961,7 +977,7 @@ public class MainView extends BorderPane {
                             ContextInfo c = contextBox.getValue();
                             return c == null ? null : c.name();
                         },
-                        this::effectiveNamespace);
+                        this::scopeNamespace);
                 console.setOnClose(() -> toggleConsole(false));
             }
             if (!verticalSplit.getItems().contains(console)) {
@@ -988,7 +1004,7 @@ public class MainView extends BorderPane {
                         ContextInfo c = contextBox.getValue();
                         return c == null ? null : c.name();
                     },
-                    this::effectiveNamespace);
+                    this::scopeNamespace);
             mcpServer.activity().addListener(this::onMcpActivity);
         }
         return mcpServer;
@@ -1817,15 +1833,15 @@ public class MainView extends BorderPane {
         table.setRowFactory(tv -> buildRow());
         // While the details pane is open, it follows the selection (click or ↑/↓), staying on the same tab.
         table.getSelectionModel().selectedItemProperty().addListener((o, a, row) -> {
-            if (row == null || allNsMode.get() || detailKind != currentKind
+            if (row == null || detailKind != currentKind
                     || !centerSplit.getItems().contains(detailsPane)) {
                 return;
             }
-            String name = resourceName(row);
-            if (name == null || name.equals(currentDetailName)) {
+            ResourceRef ref = refOf(row);
+            if (ref == null || ref.equals(detailRef)) {
                 return; // same resource (e.g. a live refresh re-selected it)
             }
-            openDetails(currentKind, name, row, detailsTabs.getSelectionModel().getSelectedItem());
+            openDetails(ref, row, detailsTabs.getSelectionModel().getSelectedItem());
         });
         // The "+" button at the top-right of the header lets the user show/hide any column.
         table.setTableMenuButtonVisible(true);
@@ -1959,6 +1975,14 @@ public class MainView extends BorderPane {
     // --- row interactions (context menu + double-click) -------------------------------------
 
     /** A table row wired with a right-click menu and a double-click-to-open-details gesture. */
+    private static <E extends javafx.event.Event> javafx.event.EventHandler<E> combine(
+            javafx.event.EventHandler<E> a, javafx.event.EventHandler<E> b) {
+        return e -> {
+            a.handle(e);
+            b.handle(e);
+        };
+    }
+
     private TableRow<List<String>> buildRow() {
         TableRow<List<String>> row = new TableRow<>();
 
@@ -1975,59 +1999,59 @@ public class MainView extends BorderPane {
         logs.setOnAction(e -> showDetails(row.getItem(), logsTab));
 
         MenuItem portForward = new MenuItem("Port forward…");
-        portForward.setOnAction(e -> openPortForwardDialog(resourceName(row.getItem())));
+        portForward.setOnAction(e -> openPortForwardDialog(refOf(row.getItem())));
 
         // Navigation: pod → its controller / Service, and workload → its pods.
         MenuItem goToOwner = new MenuItem("Go to controller");
-        goToOwner.setOnAction(e -> goToOwnerAction(resourceName(row.getItem())));
+        goToOwner.setOnAction(e -> goToOwnerAction(refOf(row.getItem())));
 
         MenuItem goToService = new MenuItem("Go to Service");
-        goToService.setOnAction(e -> goToServiceAction(resourceName(row.getItem())));
+        goToService.setOnAction(e -> goToServiceAction(refOf(row.getItem())));
 
         MenuItem showPods = new MenuItem("Show pods");
-        showPods.setOnAction(e -> showPodsForWorkload(currentKind, resourceName(row.getItem())));
+        showPods.setOnAction(e -> showPodsForWorkload(refOf(row.getItem())));
 
         // Secrets: seal into an encrypted SealedSecret (safe to commit to Git).
         MenuItem seal = new MenuItem("🔒 Seal as SealedSecret…");
-        seal.setOnAction(e -> sealExistingSecret(resourceName(row.getItem())));
+        seal.setOnAction(e -> sealExistingSecret(refOf(row.getItem())));
 
         // SealedSecrets: re-seal with edited values (pre-filled from the unsealed Secret).
         MenuItem reseal = new MenuItem("🔒 Re-seal / edit…");
-        reseal.setOnAction(e -> resealSealedSecret(resourceName(row.getItem())));
+        reseal.setOnAction(e -> resealSealedSecret(refOf(row.getItem())));
 
         // CronJobs: explain the schedule and show the next run times.
         MenuItem explainSchedule = new MenuItem("⏰ Explain schedule…");
         explainSchedule.setOnAction(e -> openCronDialog(cellValue(row.getItem(), "Schedule")));
 
         MenuItem copyName = new MenuItem("Copy name");
-        copyName.setOnAction(e -> copyToClipboard(resourceName(row.getItem())));
+        copyName.setOnAction(e -> copyToClipboard(nameOfRow(row.getItem())));
 
         MenuItem copyYaml = new MenuItem("Copy YAML");
-        copyYaml.setOnAction(e -> copyYaml(currentKind, resourceName(row.getItem())));
+        copyYaml.setOnAction(e -> copyYaml(refOf(row.getItem())));
 
         // Mutating actions
         MenuItem restart = new MenuItem("Restart (rollout)");
-        restart.setOnAction(e -> restartAction(resourceName(row.getItem())));
+        restart.setOnAction(e -> restartAction(refOf(row.getItem())));
 
         MenuItem restartPod = new MenuItem("Restart (recreate)");
-        restartPod.setOnAction(e -> restartPodAction(resourceName(row.getItem())));
+        restartPod.setOnAction(e -> restartPodAction(refOf(row.getItem())));
 
         MenuItem scale = new MenuItem("Scale…");
-        scale.setOnAction(e -> scaleAction(resourceName(row.getItem())));
+        scale.setOnAction(e -> scaleAction(refOf(row.getItem())));
 
         MenuItem history = new MenuItem("↶ Rollout history / rollback…");
-        history.setOnAction(e -> openDetails(currentKind, resourceName(row.getItem()), row.getItem(), historyTab));
+        history.setOnAction(e -> openDetails(refOf(row.getItem()), row.getItem(), historyTab));
 
         MenuItem cronTrigger = new MenuItem("▶ Run now (trigger)…");
-        cronTrigger.setOnAction(e -> cronTriggerAction(resourceName(row.getItem())));
+        cronTrigger.setOnAction(e -> cronTriggerAction(refOf(row.getItem())));
         MenuItem cronSuspend = new MenuItem("⏸ Suspend");
-        cronSuspend.setOnAction(e -> cronSuspendAction(resourceName(row.getItem()), true));
+        cronSuspend.setOnAction(e -> cronSuspendAction(refOf(row.getItem()), true));
         MenuItem cronResume = new MenuItem("⏵ Resume");
-        cronResume.setOnAction(e -> cronSuspendAction(resourceName(row.getItem()), false));
+        cronResume.setOnAction(e -> cronSuspendAction(refOf(row.getItem()), false));
 
         MenuItem delete = new MenuItem("Delete");
         delete.getStyleClass().add("danger-item");
-        delete.setOnAction(e -> deleteAction(currentKind, resourceName(row.getItem())));
+        delete.setOnAction(e -> deleteAction(refOf(row.getItem())));
 
         ContextMenu menu = new ContextMenu(details, yaml, events, logs, portForward,
                 goToOwner, goToService, showPods, seal, reseal, explainSchedule,
@@ -2077,29 +2101,34 @@ public class MainView extends BorderPane {
             cronResume.setDisable(!canPatch);
         });
 
-        // A read-only menu for "All namespaces" mode (act on a resource by picking its namespace).
-        MenuItem allYaml = new MenuItem("View YAML");
-        allYaml.setOnAction(e -> openYamlDialog(currentKind, nameOfRow(row.getItem()),
-                namespaceOfRow(row.getItem())));
-        MenuItem allCopyName = new MenuItem("Copy name");
-        allCopyName.setOnAction(e -> copyToClipboard(nameOfRow(row.getItem())));
+        // Combined (All / multi-namespace) views use the same menu: every action carries the row's own
+        // namespace via refOf(). "Go to this namespace" narrows the selector to it.
         MenuItem goToNs = new MenuItem("Go to this namespace");
-        goToNs.setOnAction(e -> namespaceBox.setValue(namespaceOfRow(row.getItem())));
-        ContextMenu allMenu = new ContextMenu(allYaml, allCopyName, new SeparatorMenuItem(), goToNs);
+        goToNs.setOnAction(e -> {
+            String target = namespaceOfRow(row.getItem());
+            if (target != null && !target.isBlank()) {
+                nsSubset = null;
+                if (target.equals(namespaceBox.getValue())) {
+                    onSelectionChanged();
+                } else {
+                    namespaceBox.setValue(target); // fires the normal selection change
+                }
+            }
+        });
+        SeparatorMenuItem goToNsSep = new SeparatorMenuItem();
+        menu.getItems().addAll(goToNsSep, goToNs);
+        menu.setOnShowing(menu.getOnShowing() == null ? null : combine(menu.getOnShowing(), e -> {
+            goToNs.setVisible(allNsMode.get());
+            goToNsSep.setVisible(allNsMode.get());
+        }));
 
-        // Only show a menu on non-empty rows; use the read-only menu in all-namespaces mode.
+        // Only show a menu on non-empty rows.
         row.contextMenuProperty().bind(
-                Bindings.when(row.emptyProperty()).then((ContextMenu) null)
-                        .otherwise(Bindings.when(allNsMode).then(allMenu).otherwise(menu)));
+                Bindings.when(row.emptyProperty()).then((ContextMenu) null).otherwise(menu));
 
         row.setOnMouseClicked(ev -> {
             if (ev.getButton() == MouseButton.PRIMARY && ev.getClickCount() == 2 && !row.isEmpty()) {
-                if (allNsMode.get()) {
-                    openYamlDialog(currentKind, nameOfRow(row.getItem()),
-                            namespaceOfRow(row.getItem()));
-                } else {
-                    showDetails(row.getItem(), overviewTab);
-                }
+                showDetails(row.getItem(), overviewTab);
             }
         });
         return row;
@@ -2122,7 +2151,12 @@ public class MainView extends BorderPane {
 
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
-        VBox titleBox = new VBox(2, detailsTitle, detailsSubtitle);
+        detailsNsChip.setStyle("-fx-background-color: #dbeafe; -fx-text-fill: #1d4ed8; "
+                + "-fx-background-radius: 10; -fx-padding: 1 8 1 8; -fx-font-size: 11px; -fx-font-weight: bold;");
+        detailsNsChip.setTooltip(new Tooltip("Namespace of this resource"));
+        HBox subtitleRow = new HBox(8, detailsSubtitle, detailsNsChip);
+        subtitleRow.setAlignment(Pos.CENTER_LEFT);
+        VBox titleBox = new VBox(2, detailsTitle, subtitleRow);
         HBox header = new HBox(8, titleBox, spacer, detailsActionsBtn, close);
         header.setAlignment(Pos.TOP_LEFT);
         header.setPadding(new Insets(14, 14, 8, 16));
@@ -2139,6 +2173,10 @@ public class MainView extends BorderPane {
         eventsArea.getStyleClass().add("yaml-area");
 
         overviewTab.setClosable(false);
+        ScrollPane overviewScroll = new ScrollPane(overviewBox);
+        overviewScroll.setFitToWidth(true);
+        overviewScroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
+        overviewTab.setContent(overviewScroll);
         yamlTab.setClosable(false);
         yamlTab.setContent(buildYamlPane());
         eventsTab.setClosable(false);
@@ -2304,7 +2342,7 @@ public class MainView extends BorderPane {
         rolloutTable.setItems(FXCollections.observableArrayList());
         rolloutTable.setPlaceholder(new Label("Loading…"));
         rolloutShowDiff(null);
-        String ns = namespaceBox.getValue();
+        String ns = detailNs();
         runAsync(() -> service.deploymentHistory(ctx.name(), ns, name), revs -> {
             if (gen != rolloutGen) {
                 return;
@@ -2349,7 +2387,7 @@ public class MainView extends BorderPane {
         if (rev == null || rev.current() || name == null || ctx == null) {
             return;
         }
-        String ns = namespaceBox.getValue();
+        String ns = detailNs();
         boolean ok = confirm("Roll back " + name + " to revision " + rev.revision() + "?",
                 "Images: " + rev.images()
                         + (rev.changeCause().isBlank() ? "" : "\nChange cause: " + rev.changeCause())
@@ -2550,10 +2588,10 @@ public class MainView extends BorderPane {
             return;
         }
         if (openWindows.focusExisting(OpenWindows.key(OpenWindows.Kind.SHELL, ctx.name(),
-                namespaceBox.getValue(), shellPod))) {
+                detailNs(), shellPod))) {
             return; // already detached: just bring it forward
         }
-        new ShellWindow(service, ctx.name(), namespaceBox.getValue(), shellPod,
+        new ShellWindow(service, ctx.name(), detailNs(), shellPod,
                 shellContainerBox.getValue(), openWindows).show();
     }
 
@@ -2564,7 +2602,7 @@ public class MainView extends BorderPane {
         }
         String container = shellContainerBox.getValue();
         String pod = shellPod;
-        String ns = namespaceBox.getValue();
+        String ns = detailNs();
         boolean tty = shellTtyRadio.isSelected();
         shellArea.appendText("Connecting to " + pod
                 + (container != null ? " [" + container + "]" : "")
@@ -2845,7 +2883,7 @@ public class MainView extends BorderPane {
             return;
         }
         yamlArea.setText("Loading…");
-        runAsync(() -> service.describeYaml(ctx.name(), namespaceBox.getValue(), detailKind, currentDetailName),
+        runAsync(() -> service.describeYaml(ctx.name(), detailNs(), detailKind, currentDetailName),
                 yamlArea::setText);
     }
 
@@ -2875,7 +2913,7 @@ public class MainView extends BorderPane {
             return;
         }
         eventsArea.setText("Loading…");
-        runAsync(() -> service.describeEvents(ctx.name(), namespaceBox.getValue(), detailKind, currentDetailName),
+        runAsync(() -> service.describeEvents(ctx.name(), detailNs(), detailKind, currentDetailName),
                 eventsArea::setText);
     }
 
@@ -3217,7 +3255,7 @@ public class MainView extends BorderPane {
         if (row == null) {
             return;
         }
-        openDetails(currentKind, resourceName(row), row, target);
+        openDetails(refOf(row), row, target);
     }
 
     /** Open details for a resource by kind + name (used by the topology view; row may be null). */
@@ -3225,19 +3263,30 @@ public class MainView extends BorderPane {
         openDetails(kind, name, null, yamlTab);
     }
 
+    /** Open details for a resource named in the current single-namespace scope (topology, navigation). */
+    private void openDetails(ResourceKind kind, String name, List<String> row, Tab target) {
+        openDetails(refInScope(kind, name), row, target);
+    }
+
     /**
      * Populate and reveal the details panel for a resource. When {@code row} is non-null its cell
      * values populate the Overview; otherwise only the name is shown (YAML has the full picture).
      */
-    private void openDetails(ResourceKind kind, String name, List<String> row, Tab target) {
-        if (name == null || name.isEmpty()) {
+    private void openDetails(ResourceRef ref, List<String> row, Tab target) {
+        if (ref == null || ref.name().isEmpty()) {
             return;
         }
+        ResourceKind kind = ref.kind();
+        String name = ref.name();
+        detailRef = ref;
         detailKind = kind;
         currentDetailName = name;
         detailsTitle.setText(name);
-        detailsSubtitle.setText(kind.label() + (kind.namespaced() ? " · " + safeNamespace() : ""));
-        populateDetailsActions(kind, name);
+        detailsSubtitle.setText(kind.label());
+        detailsNsChip.setText(ref.namespace());
+        detailsNsChip.setVisible(kind.namespaced() && !ref.namespace().isEmpty());
+        detailsNsChip.setManaged(detailsNsChip.isVisible());
+        populateDetailsActions(ref);
 
         // Overview: from the row's cells when we have them, else just the name. Values are selectable
         // read-only fields, so you can select + Ctrl+C or right-click → Copy to share them.
@@ -3251,8 +3300,13 @@ public class MainView extends BorderPane {
                 Label key = new Label(cols.get(i));
                 key.getStyleClass().add("kv-key");
                 key.setMinWidth(110);
-                HBox line = new HBox(10, key, copyableValue(value));
-                line.setAlignment(Pos.CENTER_LEFT);
+                Label valueLabel = wrappedValue(value);
+                String statusStyle = statusStyle(cols.get(i), value);
+                if (statusStyle != null) {
+                    valueLabel.setStyle(statusStyle);
+                }
+                HBox line = new HBox(10, key, valueLabel);
+                line.setAlignment(Pos.TOP_LEFT);
                 overviewBox.getChildren().add(line);
             }
         } else {
@@ -3262,7 +3316,7 @@ public class MainView extends BorderPane {
             key.setMinWidth(110);
             Label hint = new Label("See the YAML tab for full details.");
             hint.getStyleClass().add("muted");
-            overviewBox.getChildren().addAll(new HBox(10, key, copyableValue(name)), hint);
+            overviewBox.getChildren().addAll(new HBox(10, key, wrappedValue(name)), hint);
         }
         // A "Copy all" button above the fields, to grab the whole Overview at once.
         String allText = all.toString();
@@ -3273,6 +3327,10 @@ public class MainView extends BorderPane {
         Region copyAllSpacer = new Region();
         HBox.setHgrow(copyAllSpacer, Priority.ALWAYS);
         overviewBox.getChildren().add(0, new HBox(copyAllSpacer, copyAll));
+        overviewMeta.getChildren().clear();
+        overviewEvents.getChildren().clear();
+        overviewPods.getChildren().clear();
+        overviewBox.getChildren().addAll(overviewMeta, overviewPods, overviewEvents);
 
         // Build the tab set for this kind: Overview + YAML always; Events when applicable; Logs for pods.
         boolean isPod = kind == ResourceKind.PODS;
@@ -3318,18 +3376,36 @@ public class MainView extends BorderPane {
 
         // YAML: fetched lazily off the FX thread.
         yamlArea.setText("Loading…");
-        runAsync(() -> service.describeYaml(ctx.name(), namespaceBox.getValue(), kind, name),
-                yamlArea::setText);
+        runAsync(() -> service.describeYaml(ctx.name(), ref.namespace(), kind, name), yaml -> {
+            yamlArea.setText(yaml);
+            if (ref.equals(detailRef)) { // ignore a late answer for a resource we've moved away from
+                renderOverviewMeta(yaml);
+            }
+        });
+
+        if (kind == ResourceKind.DEPLOYMENTS || kind == ResourceKind.REPLICASETS
+                || kind == ResourceKind.STATEFULSETS || kind == ResourceKind.DAEMONSETS
+                || kind == ResourceKind.JOBS) {
+            runAsync(() -> service.podsForWorkload(ctx.name(), ref.namespace(), kind, name), names -> {
+                if (ref.equals(detailRef)) {
+                    renderOverviewPods(ref, names);
+                }
+            });
+        }
 
         if (kind.crdBacked()) {
-            loadCrdStatus(ctx.name(), namespaceBox.getValue(), kind, name);
+            loadCrdStatus(ctx.name(), ref.namespace(), kind, name);
         }
 
         // Events: the "why" behind a failing resource (skipped for kinds that don't emit events).
         if (kindHasEvents(kind)) {
             eventsArea.setText("Loading…");
-            runAsync(() -> service.describeEvents(ctx.name(), namespaceBox.getValue(), kind, name),
-                    eventsArea::setText);
+            runAsync(() -> service.describeEvents(ctx.name(), ref.namespace(), kind, name), text -> {
+                eventsArea.setText(text);
+                if (ref.equals(detailRef)) {
+                    renderOverviewEvents(text);
+                }
+            });
         }
 
         // Logs: load the container list, then the log tail.
@@ -3339,7 +3415,7 @@ public class MainView extends BorderPane {
             setLogStatusDot(columnValue(row, "Status"));
             shellArea.clear();
             logsArea.setText("Loading…");
-            String ns = namespaceBox.getValue();
+            String ns = ref.namespace();
             runAsync(() -> service.listPodContainers(ctx.name(), ns, name), containers -> {
                 // Populate with the handler detached so we trigger exactly one load below,
                 // even when the first container name is unchanged from the previous pod.
@@ -3360,6 +3436,535 @@ public class MainView extends BorderPane {
             stopLogStream();
             stopMetricsPolling();
         }
+    }
+
+    // --- Overview extras: metadata + events ---------------------------------------------------
+
+    /** Labels, owner, created time and annotations, read from the YAML we already fetched. */
+    @SuppressWarnings("unchecked")
+    private void renderOverviewMeta(String yaml) {
+        overviewMeta.getChildren().clear();
+        java.util.Map<String, Object> root;
+        try {
+            Object parsed = io.fabric8.kubernetes.client.utils.Serialization.unmarshal(yaml, java.util.Map.class);
+            if (!(parsed instanceof java.util.Map<?, ?> m) || !(m.get("metadata") instanceof java.util.Map<?, ?>)) {
+                return;
+            }
+            root = (java.util.Map<String, Object>) m;
+        } catch (RuntimeException ex) {
+            return; // not parseable (e.g. a "not found" comment): just skip the extras
+        }
+        java.util.Map<String, Object> meta = (java.util.Map<String, Object>) root.get("metadata");
+
+        List<javafx.scene.Node> out = new ArrayList<>();
+        out.addAll(overviewSpecSections(root, detailKind));
+        out.add(sectionTitle("Metadata"));
+        Object created = meta.get("creationTimestamp");
+        if (created != null) {
+            String age = ageOf(String.valueOf(created));
+            out.add(kvLine("Created", (age.isEmpty() ? "" : age + "  ") + "(" + created + ")"));
+        }
+        if (meta.get("ownerReferences") instanceof List<?> owners && !owners.isEmpty()) {
+            List<String> parts = new ArrayList<>();
+            for (Object o : owners) {
+                if (o instanceof java.util.Map<?, ?> om) {
+                    parts.add(om.get("kind") + "/" + om.get("name"));
+                }
+            }
+            out.add(kvLine("Owner", String.join(", ", parts)));
+        }
+        Object uid = meta.get("uid");
+        if (uid != null) {
+            out.add(kvLine("UID", String.valueOf(uid)));
+        }
+
+        if (meta.get("labels") instanceof java.util.Map<?, ?> labels && !labels.isEmpty()) {
+            out.add(sectionTitle("Labels"));
+            out.add(labelChips(asMap(labels)));
+        }
+        if (meta.get("annotations") instanceof java.util.Map<?, ?> anns && !anns.isEmpty()) {
+            out.add(sectionTitle("Annotations"));
+            for (var e : anns.entrySet()) {
+                String key = String.valueOf(e.getKey());
+                String value = String.valueOf(e.getValue());
+                // kubectl's last-applied blob is a whole copy of the manifest: just note it.
+                boolean blob = key.equals("kubectl.kubernetes.io/last-applied-configuration");
+                out.add(kvLine(key, blob ? "(omitted — see the YAML tab)" : value));
+            }
+        }
+        overviewMeta.getChildren().setAll(withSectionCopy(out));
+    }
+
+    private HBox kvLine(String key, String value) {
+        Label k = new Label(key);
+        k.getStyleClass().add("kv-key");
+        k.setMinWidth(110);
+        k.setMaxWidth(220);
+        HBox line = new HBox(10, k, wrappedValue(value));
+        line.setAlignment(Pos.TOP_LEFT);
+        return line;
+    }
+
+    /**
+     * A value that wraps onto further lines instead of being clipped (long images, annotations…).
+     * Double-click or right-click → Copy puts the full text on the clipboard.
+     */
+    private Label wrappedValue(String text) {
+        String v = text == null ? "" : text;
+        Label l = new Label(v);
+        l.setWrapText(true);
+        l.getStyleClass().add("kv-value");
+        l.setMinWidth(0);
+        l.setPrefWidth(10); // let the HBox hand it the remaining width, then wrap to it
+        l.setMaxWidth(Double.MAX_VALUE);
+        HBox.setHgrow(l, Priority.ALWAYS);
+        MenuItem copy = new MenuItem("Copy");
+        copy.setOnAction(e -> copyToClipboard(v));
+        l.setContextMenu(new ContextMenu(copy));
+        l.setOnMouseClicked(e -> {
+            if (e.getClickCount() == 2) {
+                copyToClipboard(v);
+            }
+        });
+        return l;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.Map<String, Object> asMap(Object o) {
+        return o instanceof java.util.Map<?, ?> m ? (java.util.Map<String, Object>) m : java.util.Map.of();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Object> asList(Object o) {
+        return o instanceof List<?> l ? (List<Object>) l : List.of();
+    }
+
+    private static String str(Object o) {
+        return o == null ? "" : String.valueOf(o);
+    }
+
+    private static String num(java.util.Map<String, Object> m, String key) {
+        Object v = m.get(key);
+        return v == null ? "0" : String.valueOf(v);
+    }
+
+    private Label chip(String text, String bg, String fg) {
+        Label l = new Label(text);
+        l.setStyle("-fx-background-color: " + bg + "; -fx-text-fill: " + fg + "; -fx-background-radius: 10; "
+                + "-fx-padding: 1 8 1 8; -fx-font-size: 11px;");
+        return l;
+    }
+
+    /** key=value chips (click to copy), wrapping across lines. */
+    private javafx.scene.layout.FlowPane labelChips(java.util.Map<String, Object> labels) {
+        javafx.scene.layout.FlowPane flow = new javafx.scene.layout.FlowPane(6, 6);
+        flow.setMinWidth(0);
+        flow.setPrefWidth(10);
+        HBox.setHgrow(flow, Priority.ALWAYS);
+        for (var e : labels.entrySet()) {
+            Label l = chip(e.getKey() + "=" + e.getValue(), "#eef2f7", "#1f2937");
+            l.setWrapText(true);
+            l.setTooltip(new Tooltip("Click to copy"));
+            l.setOnMouseClicked(ev -> copyToClipboard(e.getKey() + "=" + e.getValue()));
+            flow.getChildren().add(l);
+        }
+        return flow;
+    }
+
+    private HBox kvNode(String key, javafx.scene.Node value) {
+        Label k = new Label(key);
+        k.getStyleClass().add("kv-key");
+        k.setMinWidth(110);
+        k.setMaxWidth(220);
+        HBox line = new HBox(10, k, value);
+        line.setAlignment(Pos.TOP_LEFT);
+        return line;
+    }
+
+    private static void addFact(List<javafx.scene.Node> into, java.util.function.BiFunction<String, String, HBox> line,
+                                String key, String value) {
+        if (value != null && !value.isBlank()) {
+            into.add(line.apply(key, value));
+        }
+    }
+
+    private static String pairs(java.util.Map<String, Object> m) {
+        List<String> parts = new ArrayList<>();
+        for (var e : m.entrySet()) {
+            parts.add(e.getKey() + " " + e.getValue());
+        }
+        return String.join(", ", parts);
+    }
+
+    /** "689d 5h ago" style age for an RFC-3339 timestamp, or "" if it can't be parsed. */
+    private static String ageOf(String timestamp) {
+        try {
+            long secs = java.time.Duration.between(java.time.Instant.parse(timestamp), java.time.Instant.now())
+                    .getSeconds();
+            if (secs < 0) {
+                return "";
+            }
+            long d = secs / 86400, h = secs % 86400 / 3600, m = secs % 3600 / 60;
+            return (d > 0 ? d + "d " : "") + (d > 0 || h > 0 ? h + "h " : "") + (d == 0 ? m + "m " : "") + "ago";
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    /** Kind-specific facts, containers and conditions from the resource's spec/status. */
+    private List<javafx.scene.Node> overviewSpecSections(java.util.Map<String, Object> root, ResourceKind kind) {
+        List<javafx.scene.Node> out = new ArrayList<>();
+        var spec = asMap(root.get("spec"));
+        var status = asMap(root.get("status"));
+        java.util.function.BiFunction<String, String, HBox> line = this::kvLine;
+
+        var tpl = asMap(asMap(spec.get("template")).get("spec"));
+        var jobTpl = asMap(asMap(asMap(asMap(spec.get("jobTemplate")).get("spec")).get("template")).get("spec"));
+        var podSpec = !tpl.isEmpty() ? tpl : !jobTpl.isEmpty() ? jobTpl : spec;
+
+        List<javafx.scene.Node> facts = new ArrayList<>();
+        switch (kind) {
+            case PODS -> {
+                addFact(facts, line, "Node", str(spec.get("nodeName")));
+                addFact(facts, line, "Pod IP", str(status.get("podIP")));
+                addFact(facts, line, "Host IP", str(status.get("hostIP")));
+                addFact(facts, line, "QoS class", str(status.get("qosClass")));
+                addFact(facts, line, "Service account", str(spec.get("serviceAccountName")));
+                addFact(facts, line, "Started", str(status.get("startTime")));
+            }
+            case DEPLOYMENTS, STATEFULSETS, REPLICASETS -> {
+                String desired = spec.get("replicas") == null ? "1" : str(spec.get("replicas"));
+                addFact(facts, line, "Replicas", kind == ResourceKind.DEPLOYMENTS
+                        ? desired + " desired, " + num(status, "updatedReplicas") + " updated, "
+                                + num(status, "replicas") + " total, " + num(status, "availableReplicas")
+                                + " available, " + num(status, "unavailableReplicas") + " unavailable"
+                        : desired + " desired, " + num(status, "readyReplicas") + " ready, "
+                                + num(status, "replicas") + " total");
+                var strat = asMap(spec.get(kind == ResourceKind.STATEFULSETS ? "updateStrategy" : "strategy"));
+                var ru = asMap(strat.get("rollingUpdate"));
+                String stratText = str(strat.get("type"));
+                if (ru.get("maxUnavailable") != null || ru.get("maxSurge") != null) {
+                    stratText += ". " + (ru.get("maxUnavailable") != null
+                            ? "Max unavailable: " + ru.get("maxUnavailable") : "")
+                            + (ru.get("maxUnavailable") != null && ru.get("maxSurge") != null ? ", " : "")
+                            + (ru.get("maxSurge") != null ? "max surge: " + ru.get("maxSurge") : "");
+                } else if (ru.get("partition") != null) {
+                    stratText += ". Partition: " + ru.get("partition");
+                }
+                addFact(facts, line, "Strategy", stratText);
+                var match = asMap(asMap(spec.get("selector")).get("matchLabels"));
+                if (!match.isEmpty()) {
+                    facts.add(kvNode("Selector", labelChips(match)));
+                }
+                var nodeSel = asMap(podSpec.get("nodeSelector"));
+                if (!nodeSel.isEmpty()) {
+                    facts.add(kvNode("Node selector", labelChips(nodeSel)));
+                }
+                addFact(facts, line, "Service account", str(podSpec.get("serviceAccountName")));
+                if (spec.get("progressDeadlineSeconds") != null) {
+                    addFact(facts, line, "Progress deadline", spec.get("progressDeadlineSeconds") + "s");
+                }
+                addFact(facts, line, "Revision history limit", str(spec.get("revisionHistoryLimit")));
+            }
+            case DAEMONSETS -> {
+                addFact(facts, line, "Pods", num(status, "desiredNumberScheduled") + " desired, "
+                        + num(status, "currentNumberScheduled") + " scheduled, " + num(status, "numberReady")
+                        + " ready, " + num(status, "numberAvailable") + " available");
+                addFact(facts, line, "Strategy", str(asMap(spec.get("updateStrategy")).get("type")));
+                var match = asMap(asMap(spec.get("selector")).get("matchLabels"));
+                if (!match.isEmpty()) {
+                    facts.add(kvNode("Selector", labelChips(match)));
+                }
+            }
+            case SERVICES -> {
+                addFact(facts, line, "Type", str(spec.get("type")));
+                addFact(facts, line, "Cluster IP", str(spec.get("clusterIP")));
+                addFact(facts, line, "External name", str(spec.get("externalName")));
+                List<String> lb = new ArrayList<>();
+                for (Object o : asList(asMap(status.get("loadBalancer")).get("ingress"))) {
+                    var m = asMap(o);
+                    lb.add(m.get("ip") != null ? str(m.get("ip")) : str(m.get("hostname")));
+                }
+                addFact(facts, line, "Load balancer", String.join(", ", lb));
+                List<String> ports = new ArrayList<>();
+                for (Object o : asList(spec.get("ports"))) {
+                    var m = asMap(o);
+                    String proto = m.get("protocol") == null ? "TCP" : str(m.get("protocol"));
+                    ports.add(str(m.get("port")) + " → " + str(m.get("targetPort")) + "/" + proto
+                            + (m.get("nodePort") != null ? " (nodePort " + m.get("nodePort") + ")" : "")
+                            + (m.get("name") != null ? "  " + m.get("name") : ""));
+                }
+                addFact(facts, line, "Ports", String.join("\n", ports));
+                var sel = asMap(spec.get("selector"));
+                if (!sel.isEmpty()) {
+                    facts.add(kvNode("Selector", labelChips(sel)));
+                }
+            }
+            default -> { }
+        }
+        if (!facts.isEmpty()) {
+            out.add(sectionTitle("Details"));
+            out.addAll(facts);
+        }
+
+        // Conditions: status chips (green/red for the ones that mean "healthy" when True).
+        List<Object> conds = asList(status.get("conditions"));
+        if (!conds.isEmpty()) {
+            out.add(sectionTitle("Conditions"));
+            java.util.Set<String> healthyWhenTrue = java.util.Set.of("Ready", "Available", "Progressing",
+                    "Initialized", "ContainersReady", "PodScheduled", "Complete", "Established", "Accepted",
+                    "Programmed", "Approved", "NamesAccepted");
+            javafx.scene.layout.FlowPane flow = new javafx.scene.layout.FlowPane(6, 6);
+            List<javafx.scene.Node> attention = new ArrayList<>();
+            for (Object o : conds) {
+                var c = asMap(o);
+                String type = str(c.get("type"));
+                String st = str(c.get("status"));
+                boolean good = healthyWhenTrue.contains(type) ? "True".equals(st) : false;
+                boolean bad = healthyWhenTrue.contains(type) ? !"True".equals(st) : "True".equals(st);
+                Label ch = chip(type, good ? "#dcfce7" : bad ? "#fee2e2" : "#e5e7eb",
+                        good ? "#15803d" : bad ? "#b91c1c" : "#4b5563");
+                String why = (str(c.get("reason")) + " " + str(c.get("message"))).trim();
+                ch.setTooltip(new Tooltip(type + ": " + st + (why.isEmpty() ? "" : "\n" + why)));
+                flow.getChildren().add(ch);
+                String since = ageOf(str(c.get("lastTransitionTime")));
+                attention.add(kvLine(type, st + (since.isEmpty() ? "" : " · " + since)
+                        + (str(c.get("reason")).isEmpty() ? "" : " · " + c.get("reason"))
+                        + (bad && !str(c.get("message")).isEmpty() ? "\n" + c.get("message") : "")));
+            }
+            out.add(flow);
+            out.addAll(attention);
+        }
+
+        // Containers (pods, and the pod template of workloads / jobs / cronjobs).
+        for (String[] group : new String[][]{{"initContainers", "initContainerStatuses", "Init containers"},
+                {"containers", "containerStatuses", "Containers"}}) {
+            List<Object> cs = asList(podSpec.get(group[0]));
+            if (cs.isEmpty()) {
+                continue;
+            }
+            java.util.Map<String, java.util.Map<String, Object>> statuses = new java.util.HashMap<>();
+            for (Object o : asList(status.get(group[1]))) {
+                statuses.put(str(asMap(o).get("name")), asMap(o));
+            }
+            out.add(sectionTitle(group[2]));
+            for (Object o : cs) {
+                var c = asMap(o);
+                out.add(containerCard(c, statuses.getOrDefault(str(c.get("name")), java.util.Map.of())));
+            }
+        }
+        return out;
+    }
+
+    /** Green / amber / red styling for status-like Overview values (Running, Pending, CrashLoopBackOff…). */
+    private static String statusStyle(String column, String value) {
+        String c = column == null ? "" : column.toLowerCase();
+        if (!(c.equals("status") || c.equals("phase") || c.equals("state") || c.equals("ready")
+                || c.equals("health") || c.equals("available"))) {
+            return null;
+        }
+        String v = value == null ? "" : value.trim().toLowerCase();
+        if (v.isEmpty() || v.equals("-")) {
+            return null;
+        }
+        String color;
+        java.util.regex.Matcher frac = java.util.regex.Pattern.compile("(\\d+)/(\\d+)").matcher(v);
+        if (frac.matches()) {
+            int a = Integer.parseInt(frac.group(1)), b = Integer.parseInt(frac.group(2));
+            color = b == 0 ? null : a == b ? "#15803d" : a == 0 ? "#b91c1c" : "#b45309";
+        } else if (v.contains("error") || v.contains("backoff") || v.contains("fail") || v.contains("oom")
+                || v.equals("evicted") || v.equals("notready") || v.equals("false") || v.equals("lost")
+                || v.contains("cannot") || v.contains("invalid")) {
+            color = "#b91c1c";
+        } else if (java.util.Set.of("running", "active", "bound", "ready", "available", "succeeded", "complete",
+                "completed", "true", "healthy", "approved", "synced", "deployed").contains(v)) {
+            color = "#15803d";
+        } else if (v.contains("pending") || v.contains("creating") || v.contains("terminating")
+                || v.contains("init") || v.equals("unknown") || v.equals("progressing") || v.equals("waiting")
+                || v.equals("released")) {
+            color = "#b45309";
+        } else {
+            color = null;
+        }
+        return color == null ? null : "-fx-text-fill: " + color + "; -fx-font-weight: bold;";
+    }
+
+    /** The plain text a node shows, for the per-section Copy button. */
+    private static String nodeText(javafx.scene.Node n) {
+        if (n instanceof javafx.scene.control.Labeled l) {
+            return l.getText();
+        }
+        if (n instanceof TextArea t) {
+            return t.getText();
+        }
+        if (n instanceof javafx.scene.layout.FlowPane f) {
+            List<String> parts = new ArrayList<>();
+            f.getChildren().forEach(c -> parts.add(nodeText(c)));
+            return String.join(", ", parts);
+        }
+        if (n instanceof HBox h) {
+            if (h.getChildren().size() == 2 && h.getChildren().get(0) instanceof Label k
+                    && k.getStyleClass().contains("kv-key")) {
+                return k.getText() + ": " + nodeText(h.getChildren().get(1));
+            }
+            List<String> parts = new ArrayList<>();
+            h.getChildren().forEach(c -> parts.add(nodeText(c)));
+            return String.join(" ", parts);
+        }
+        if (n instanceof VBox v) {
+            List<String> parts = new ArrayList<>();
+            v.getChildren().forEach(c -> parts.add(nodeText(c)));
+            return String.join("\n", parts);
+        }
+        return "";
+    }
+
+    /** Give every section (a title plus the nodes up to the next title) a small "copy this section" button. */
+    private List<javafx.scene.Node> withSectionCopy(List<javafx.scene.Node> nodes) {
+        List<javafx.scene.Node> out = new ArrayList<>();
+        int i = 0;
+        while (i < nodes.size()) {
+            javafx.scene.Node n = nodes.get(i);
+            if (n instanceof Label title && "section".equals(title.getUserData())) {
+                int j = i + 1;
+                while (j < nodes.size()
+                        && !(nodes.get(j) instanceof Label next && "section".equals(next.getUserData()))) {
+                    j++;
+                }
+                List<javafx.scene.Node> body = nodes.subList(i + 1, j);
+                StringBuilder text = new StringBuilder(title.getText()).append('\n');
+                for (javafx.scene.Node b : body) {
+                    text.append(nodeText(b)).append('\n');
+                }
+                String copied = text.toString().strip();
+                Button copy = new Button("⧉");
+                copy.getStyleClass().add("icon-button");
+                copy.setTooltip(new Tooltip("Copy this section"));
+                copy.setOnAction(e -> {
+                    copyToClipboard(copied);
+                    status("Copied “" + title.getText() + "”.");
+                });
+                // Small, right next to the title so it's clearly this section's copy button.
+                copy.setStyle("-fx-font-size: 13px; -fx-padding: 1 6 1 6;");
+                HBox header = new HBox(4, title, copy);
+                header.setAlignment(Pos.CENTER_LEFT);
+                out.add(header);
+                out.addAll(body);
+                i = j;
+            } else {
+                out.add(n);
+                i++;
+            }
+        }
+        return out;
+    }
+
+    private static String probeText(java.util.Map<String, Object> pr) {
+        String what;
+        if (pr.get("httpGet") != null) {
+            var h = asMap(pr.get("httpGet"));
+            what = "http-get " + str(h.get("path")) + " port " + str(h.get("port"))
+                    + (h.get("scheme") != null ? " " + h.get("scheme") : "");
+        } else if (pr.get("tcpSocket") != null) {
+            what = "tcp port " + str(asMap(pr.get("tcpSocket")).get("port"));
+        } else if (pr.get("exec") != null) {
+            what = "exec " + String.join(" ", asList(asMap(pr.get("exec")).get("command")).stream()
+                    .map(String::valueOf).toList());
+        } else if (pr.get("grpc") != null) {
+            what = "grpc port " + str(asMap(pr.get("grpc")).get("port"));
+        } else {
+            what = "configured";
+        }
+        java.util.function.BiFunction<String, String, String> or = (k, d) -> pr.get(k) == null ? d : str(pr.get(k));
+        return what + "\ndelay " + or.apply("initialDelaySeconds", "0") + "s · period "
+                + or.apply("periodSeconds", "10") + "s · timeout " + or.apply("timeoutSeconds", "1")
+                + "s · success " + or.apply("successThreshold", "1") + " · failure "
+                + or.apply("failureThreshold", "3");
+    }
+
+    private VBox containerCard(java.util.Map<String, Object> c, java.util.Map<String, Object> st) {
+        Label name = new Label(str(c.get("name")));
+        name.setStyle("-fx-font-weight: bold;");
+        HBox head = new HBox(8, name);
+        head.setAlignment(Pos.CENTER_LEFT);
+        if (!st.isEmpty()) {
+            var state = asMap(st.get("state"));
+            String key = state.keySet().stream().findFirst().orElse("");
+            String reason = str(asMap(state.get(key)).get("reason"));
+            boolean ready = Boolean.TRUE.equals(st.get("ready"));
+            boolean good = ready || ("terminated".equals(key) && "Completed".equals(reason));
+            boolean bad = "waiting".equals(key) || ("terminated".equals(key) && !good);
+            head.getChildren().add(chip(key.isEmpty() ? "unknown" : key + (reason.isEmpty() ? "" : " · " + reason),
+                    good ? "#dcfce7" : bad ? "#fee2e2" : "#e5e7eb",
+                    good ? "#15803d" : bad ? "#b91c1c" : "#4b5563"));
+        }
+        VBox card = new VBox(4, head, kvLine("Image", str(c.get("image"))));
+        if (c.get("imagePullPolicy") != null) {
+            card.getChildren().add(kvLine("Pull policy", str(c.get("imagePullPolicy"))));
+        }
+        card.setStyle("-fx-border-color: #e5e7eb; -fx-border-radius: 6; -fx-padding: 8;");
+
+        List<String> ports = new ArrayList<>();
+        for (Object o : asList(c.get("ports"))) {
+            var p = asMap(o);
+            ports.add(str(p.get("containerPort")) + "/" + (p.get("protocol") == null ? "TCP" : str(p.get("protocol")))
+                    + (p.get("name") != null ? " (" + p.get("name") + ")" : ""));
+        }
+        if (!ports.isEmpty()) {
+            card.getChildren().add(kvLine("Ports", String.join(", ", ports)));
+        }
+        var res = asMap(c.get("resources"));
+        String req = pairs(asMap(res.get("requests"))), lim = pairs(asMap(res.get("limits")));
+        card.getChildren().add(kvLine("Resources", req.isEmpty() && lim.isEmpty() ? "not set"
+                : (req.isEmpty() ? "" : "requests " + req) + (!req.isEmpty() && !lim.isEmpty() ? " · " : "")
+                        + (lim.isEmpty() ? "" : "limits " + lim)));
+        if (!st.isEmpty() && !"0".equals(num(st, "restartCount"))) {
+            card.getChildren().add(kvLine("Restarts", num(st, "restartCount")));
+        }
+        for (String k : new String[]{"livenessProbe", "readinessProbe", "startupProbe"}) {
+            if (c.get(k) != null) {
+                String label = k.substring(0, 1).toUpperCase() + k.replace("Probe", "").substring(1);
+                card.getChildren().add(kvLine(label, probeText(asMap(c.get(k)))));
+            }
+        }
+        int env = asList(c.get("env")).size() + asList(c.get("envFrom")).size();
+        if (env > 0) {
+            card.getChildren().add(kvLine("Environment", env + (env == 1 ? " source" : " sources")));
+        }
+        return card;
+    }
+
+    /** Pods owned by the open workload, as links that open each pod's details. */
+    private void renderOverviewPods(ResourceRef workload, List<String> names) {
+        overviewPods.getChildren().clear();
+        if (names == null || names.isEmpty()) {
+            return;
+        }
+        VBox links = new VBox(2);
+        for (String pod : names) {
+            javafx.scene.control.Hyperlink link = new javafx.scene.control.Hyperlink(pod);
+            link.setOnAction(e -> openDetails(
+                    new ResourceRef(workload.context(), workload.namespace(), ResourceKind.PODS, pod),
+                    null, overviewTab));
+            links.getChildren().add(link);
+        }
+        overviewPods.getChildren().setAll(withSectionCopy(
+                List.<javafx.scene.Node>of(sectionTitle("Pods (" + names.size() + ")"), links)));
+    }
+
+    /** The resource's recent events, inline on Overview (the Events tab keeps the full text). */
+    private void renderOverviewEvents(String text) {
+        overviewEvents.getChildren().clear();
+        if (text == null || text.isBlank()) {
+            return;
+        }
+        TextArea area = new TextArea(text.strip());
+        area.setEditable(false);
+        area.setWrapText(true);
+        area.setPrefRowCount(6);
+        area.getStyleClass().add("yaml-area");
+        overviewEvents.getChildren().setAll(withSectionCopy(
+                List.<javafx.scene.Node>of(sectionTitle("Events"), area)));
     }
 
     // --- CRD status tab (Gateway API, …) ----------------------------------------------------
@@ -3384,6 +3989,7 @@ public class MainView extends BorderPane {
     private Label sectionTitle(String text) {
         Label l = new Label(text);
         l.setStyle("-fx-font-weight: bold; -fx-font-size: 13px;");
+        l.setUserData("section");
         return l;
     }
 
@@ -3548,7 +4154,7 @@ public class MainView extends BorderPane {
         if (ctx == null) {
             return;
         }
-        String ns = namespaceBox.getValue();
+        String ns = detailNs();
         String pod = currentLogPod;
         String container = containerBox.getValue();
         int tail = tailBox.getValue() != null ? tailBox.getValue() : 500;
@@ -3672,11 +4278,11 @@ public class MainView extends BorderPane {
             return;
         }
         if (openWindows.focusExisting(OpenWindows.key(OpenWindows.Kind.LOGS, ctx.name(),
-                namespaceBox.getValue(), currentLogPod))) {
+                detailNs(), currentLogPod))) {
             return; // already detached: just bring it forward
         }
         int tail = tailBox.getValue() != null ? tailBox.getValue() : 500;
-        new LogWindow(service, ctx.name(), namespaceBox.getValue(), currentLogPod,
+        new LogWindow(service, ctx.name(), detailNs(), currentLogPod,
                 containerBox.getValue(), tail, followToggle.isSelected(), currentLogPodStatus, openWindows).show();
     }
 
@@ -3724,12 +4330,15 @@ public class MainView extends BorderPane {
         stopMetricsPolling();
         metricsPod = null;
         centerSplit.getItems().remove(detailsPane);
+        detailRef = null;
     }
 
     // --- mutating actions -------------------------------------------------------------------
 
     /** Build the details-panel "Actions" menu for the shown resource — same handlers as the table. */
-    private void populateDetailsActions(ResourceKind kind, String name) {
+    private void populateDetailsActions(ResourceRef ref) {
+        ResourceKind kind = ref.kind();
+        String name = ref.name();
         detailsActionsBtn.getItems().clear();
 
         // RBAC-aware: disable actions the user isn't allowed to perform (mirrors the row menu).
@@ -3738,31 +4347,31 @@ public class MainView extends BorderPane {
 
         if (kind == ResourceKind.DEPLOYMENTS) {
             MenuItem restart = new MenuItem("Restart (rollout)");
-            restart.setOnAction(e -> restartAction(name));
+            restart.setOnAction(e -> restartAction(ref));
             restart.setDisable(!canPatch);
             MenuItem scale = new MenuItem("Scale…");
-            scale.setOnAction(e -> scaleAction(name));
+            scale.setOnAction(e -> scaleAction(ref));
             scale.setDisable(!canPatch);
             detailsActionsBtn.getItems().addAll(restart, scale);
         }
         if (kind == ResourceKind.CRONJOBS) {
             MenuItem trigger = new MenuItem("▶ Run now (trigger)…");
-            trigger.setOnAction(e -> cronTriggerAction(name));
+            trigger.setOnAction(e -> cronTriggerAction(ref));
             trigger.setDisable(!currentPermissions.can("batch", "jobs", "create"));
             MenuItem suspend = new MenuItem("⏸ Suspend");
-            suspend.setOnAction(e -> cronSuspendAction(name, true));
+            suspend.setOnAction(e -> cronSuspendAction(ref, true));
             suspend.setDisable(!canPatch);
             MenuItem resume = new MenuItem("⏵ Resume");
-            resume.setOnAction(e -> cronSuspendAction(name, false));
+            resume.setOnAction(e -> cronSuspendAction(ref, false));
             resume.setDisable(!canPatch);
             detailsActionsBtn.getItems().addAll(trigger, suspend, resume);
         }
         if (kind == ResourceKind.PODS) {
             MenuItem restartPod = new MenuItem("Restart (recreate)");
-            restartPod.setOnAction(e -> restartPodAction(name));
+            restartPod.setOnAction(e -> restartPodAction(ref));
             restartPod.setDisable(!currentPermissions.can(g, r, "delete"));
             MenuItem portForward = new MenuItem("Port forward…");
-            portForward.setOnAction(e -> openPortForwardDialog(name));
+            portForward.setOnAction(e -> openPortForwardDialog(ref));
             detailsActionsBtn.getItems().addAll(restartPod, portForward);
         }
         if (!detailsActionsBtn.getItems().isEmpty()) {
@@ -3772,10 +4381,10 @@ public class MainView extends BorderPane {
         MenuItem copyName = new MenuItem("Copy name");
         copyName.setOnAction(e -> copyToClipboard(name));
         MenuItem copyYaml = new MenuItem("Copy YAML");
-        copyYaml.setOnAction(e -> copyYaml(kind, name));
+        copyYaml.setOnAction(e -> copyYaml(ref));
         MenuItem delete = new MenuItem("Delete");
         delete.getStyleClass().add("danger-item");
-        delete.setOnAction(e -> deleteAction(kind, name));
+        delete.setOnAction(e -> deleteAction(ref));
         delete.setDisable(!currentPermissions.can(g, r, "delete"));
         if (!kind.deletable()) { // read-only kinds: no Delete
             detailsActionsBtn.getItems().addAll(copyName, copyYaml);
@@ -3793,15 +4402,19 @@ public class MainView extends BorderPane {
         }
     }
 
+    /** Delete a resource named in the current single-namespace scope (topology). */
     private void deleteAction(ResourceKind kind, String name) {
-        if (name == null || name.isEmpty()) {
+        deleteAction(refInScope(kind, name));
+    }
+
+    private void deleteAction(ResourceRef ref) {
+        if (ref == null) {
             return;
         }
-        ContextInfo ctx = contextBox.getValue();
-        if (ctx == null) {
-            return;
-        }
-        String ns = namespaceBox.getValue();
+        ResourceKind kind = ref.kind();
+        String name = ref.name();
+        String ctxName = ref.context();
+        String ns = ref.namespace();
         boolean ok = confirm("Delete " + kind.label().toLowerCase() + "?",
                 "Delete \"" + name + "\""
                         + (kind.namespaced() ? " in namespace \"" + ns + "\"" : "") + "?\n\n"
@@ -3814,10 +4427,10 @@ public class MainView extends BorderPane {
             return;
         }
         status("Deleting " + name + "…");
-        runAsyncVoid(() -> service.deleteResource(ctx.name(), ns, kind, name),
+        runAsyncVoid(() -> service.deleteResource(ctxName, ns, kind, name),
                 () -> {
                     status("Deleted " + name + ".");
-                    if (name.equals(currentDetailName)) {
+                    if (ref.equals(detailRef)) {
                         closeDetails();
                     }
                     afterMutation();
@@ -3870,18 +4483,19 @@ public class MainView extends BorderPane {
     }
 
     /** Suspend ({@code true}) or resume ({@code false}) a CronJob. */
-    private void cronSuspendAction(String name, boolean suspend) {
-        ContextInfo ctx = contextBox.getValue();
-        if (name == null || name.isEmpty() || ctx == null) {
+    private void cronSuspendAction(ResourceRef ref, boolean suspend) {
+        if (ref == null) {
             return;
         }
-        String ns = namespaceBox.getValue();
+        String name = ref.name();
+        String ctxName = ref.context();
+        String ns = ref.namespace();
         if (suspend && !confirm("Suspend CronJob?", "Stop \"" + name + "\" from creating new Jobs?\n\n"
                 + "Jobs already running are not affected. You can resume it at any time.")) {
             return;
         }
         status((suspend ? "Suspending " : "Resuming ") + name + "…");
-        runAsyncVoid(() -> service.setCronJobSuspended(ctx.name(), ns, name, suspend),
+        runAsyncVoid(() -> service.setCronJobSuspended(ctxName, ns, name, suspend),
                 () -> {
                     status(name + (suspend ? " suspended." : " resumed — it will run on its next schedule."));
                     afterMutation();
@@ -3889,32 +4503,31 @@ public class MainView extends BorderPane {
     }
 
     /** Run a CronJob once now (its schedule is untouched). */
-    private void cronTriggerAction(String name) {
-        ContextInfo ctx = contextBox.getValue();
-        if (name == null || name.isEmpty() || ctx == null) {
+    private void cronTriggerAction(ResourceRef ref) {
+        if (ref == null) {
             return;
         }
-        String ns = namespaceBox.getValue();
+        String name = ref.name();
+        String ctxName = ref.context();
+        String ns = ref.namespace();
         if (!confirm("Run CronJob now?", "Create a Job from \"" + name + "\" in \"" + ns + "\" and run it "
                 + "right away?\n\nThe schedule isn't changed" + "; works even while the CronJob is suspended.")) {
             return;
         }
         status("Triggering " + name + "…");
         runAsyncVoid(() -> {
-            String job = service.triggerCronJob(ctx.name(), ns, name);
+            String job = service.triggerCronJob(ctxName, ns, name);
             Platform.runLater(() -> status("Created Job " + job + " from " + name + "."));
         }, this::afterMutation);
     }
 
-    private void restartAction(String name) {
-        if (name == null || name.isEmpty()) {
+    private void restartAction(ResourceRef ref) {
+        if (ref == null) {
             return;
         }
-        ContextInfo ctx = contextBox.getValue();
-        if (ctx == null) {
-            return;
-        }
-        String ns = namespaceBox.getValue();
+        String name = ref.name();
+        String ctxName = ref.context();
+        String ns = ref.namespace();
         boolean ok = confirm("Restart deployment?",
                 "Trigger a rolling restart of \"" + name + "\" in \"" + ns + "\"?\n\n"
                         + "Pods will be recreated gradually with no downtime if replicas > 1.");
@@ -3922,7 +4535,7 @@ public class MainView extends BorderPane {
             return;
         }
         status("Restarting " + name + "…");
-        runAsyncVoid(() -> service.restartDeployment(ctx.name(), ns, name),
+        runAsyncVoid(() -> service.restartDeployment(ctxName, ns, name),
                 () -> {
                     status("Rolling restart triggered for " + name + ".");
                     afterMutation();
@@ -3934,15 +4547,13 @@ public class MainView extends BorderPane {
      * controller (ReplicaSet/StatefulSet/DaemonSet/Job) to create a fresh replacement. The service
      * refuses bare pods, so a mistaken click can't silently lose an unmanaged pod.
      */
-    private void restartPodAction(String name) {
-        if (name == null || name.isEmpty()) {
+    private void restartPodAction(ResourceRef ref) {
+        if (ref == null) {
             return;
         }
-        ContextInfo ctx = contextBox.getValue();
-        if (ctx == null) {
-            return;
-        }
-        String ns = namespaceBox.getValue();
+        String name = ref.name();
+        String ctxName = ref.context();
+        String ns = ref.namespace();
         boolean ok = confirm("Restart pod?",
                 "Restart \"" + name + "\" in \"" + ns + "\"?\n\n"
                         + "Pods can't be restarted in place: this deletes the pod and its controller "
@@ -3953,10 +4564,10 @@ public class MainView extends BorderPane {
             return;
         }
         status("Restarting " + name + "…");
-        runAsync(() -> service.restartPod(ctx.name(), ns, name),
+        runAsync(() -> service.restartPod(ctxName, ns, name),
                 owner -> {
                     status("Deleted " + name + " — " + owner + " is creating a replacement.");
-                    if (name.equals(currentDetailName)) {
+                    if (ref.equals(detailRef)) {
                         closeDetails();
                     }
                     afterMutation();
@@ -3973,23 +4584,21 @@ public class MainView extends BorderPane {
         return owner != null && !owner.isBlank() && !"-".equals(owner);
     }
 
-    private void scaleAction(String name) {
-        if (name == null || name.isEmpty()) {
+    private void scaleAction(ResourceRef ref) {
+        if (ref == null) {
             return;
         }
-        ContextInfo ctx = contextBox.getValue();
-        if (ctx == null) {
-            return;
-        }
-        String ns = namespaceBox.getValue();
+        String name = ref.name();
+        String ctxName = ref.context();
+        String ns = ref.namespace();
         // Fetch the current replica count so the dialog is prefilled accurately, regardless of
         // whether we were invoked from a table row, the details panel, or the topology.
         status("Reading current scale of " + name + "…");
-        runAsync(() -> service.getDeploymentReplicas(ctx.name(), ns, name),
-                current -> showScaleDialog(ctx, ns, name, current));
+        runAsync(() -> service.getDeploymentReplicas(ctxName, ns, name),
+                current -> showScaleDialog(ctxName, ns, name, current));
     }
 
-    private void showScaleDialog(ContextInfo ctx, String ns, String name, Integer current) {
+    private void showScaleDialog(String ctxName, String ns, String name, Integer current) {
         TextInputDialog dialog = new TextInputDialog(current != null ? String.valueOf(current) : "");
         dialog.setTitle("Scale deployment");
         dialog.setHeaderText("Scale \"" + name + "\""
@@ -4013,7 +4622,7 @@ public class MainView extends BorderPane {
             return;
         }
         status("Scaling " + name + " to " + replicas + "…");
-        runAsyncVoid(() -> service.scaleDeployment(ctx.name(), ns, name, replicas),
+        runAsyncVoid(() -> service.scaleDeployment(ctxName, ns, name, replicas),
                 () -> {
                     status("Scaled " + name + " to " + replicas + " replicas.");
                     afterMutation();
@@ -4025,7 +4634,7 @@ public class MainView extends BorderPane {
         if (ctx == null || currentDetailName == null) {
             return;
         }
-        String ns = namespaceBox.getValue();
+        String ns = detailNs();
         boolean ok = confirm("Apply changes?",
                 "Apply your edits to \"" + currentDetailName + "\"?\n\n"
                         + "This replaces the live resource with the YAML shown here.");
@@ -4091,11 +4700,11 @@ public class MainView extends BorderPane {
                 return;
             }
             status("Validating (server dry-run)…");
-            runAsync(() -> service.validateManifests(ctx.name(), namespaceBox.getValue(), text),
+            runAsync(() -> service.validateManifests(ctx.name(), scopeNamespace(), text),
                     summary -> showReport("Validation (dry-run)", summary));
         });
 
-        String ns = namespaceBox.getValue();
+        String ns = scopeNamespace();
         Label hint = new Label("Server-side apply · resources without a namespace go to: "
                 + (ns != null ? ns : "(context default)"));
         hint.getStyleClass().add("muted");
@@ -4136,7 +4745,7 @@ public class MainView extends BorderPane {
         if (ctx == null) {
             return;
         }
-        String ns = namespaceBox.getValue();
+        String ns = scopeNamespace();
         status("Applying manifests…");
         runAsync(() -> service.applyManifests(ctx.name(), ns, yaml), summary -> {
             showReport("Apply result", summary);
@@ -4212,14 +4821,14 @@ public class MainView extends BorderPane {
     }
 
     /** Read an existing Secret (async) and open the Seal dialog pre-filled from it. */
-    private void sealExistingSecret(String name) {
-        ContextInfo ctx = contextBox.getValue();
-        if (ctx == null) {
+    private void sealExistingSecret(ResourceRef ref) {
+        if (ref == null) {
             return;
         }
-        String ns = effectiveNamespace();
+        String ns = ref.namespace();
+        String name = ref.name();
         status("Reading " + name + "…");
-        runAsync(() -> service.readSecret(ctx.name(), ns, name),
+        runAsync(() -> service.readSecret(ref.context(), ns, name),
                 content -> openSealSecretDialog(content));
     }
 
@@ -4351,16 +4960,16 @@ public class MainView extends BorderPane {
      * has already unsealed it into a Secret of the same name — load that to pre-fill the Seal dialog.
      * If that Secret can't be read (not unsealed yet, or no RBAC), open an empty dialog instead.
      */
-    private void resealSealedSecret(String name) {
-        ContextInfo ctx = contextBox.getValue();
-        if (ctx == null) {
+    private void resealSealedSecret(ResourceRef ref) {
+        if (ref == null) {
             return;
         }
-        String ns = effectiveNamespace();
+        String ns = ref.namespace();
+        String name = ref.name();
         status("Reading unsealed Secret " + name + "…");
         runAsync(() -> {
             try {
-                return service.readSecret(ctx.name(), ns, name);
+                return service.readSecret(ref.context(), ns, name);
             } catch (RuntimeException ex) {
                 return null;
             }
@@ -4813,7 +5422,7 @@ public class MainView extends BorderPane {
         // Namespace default: the Secret being re-sealed if present, else the toolbar selection. Shown in
         // an editable dropdown so it can be changed (strict scope binds the SealedSecret to its namespace).
         String inferredNs = prefill != null ? prefill.namespace()
-                : (allNsMode.get() ? "" : effectiveNamespace());
+                : (allNsMode.get() ? "" : scopeNamespace());
 
         Dialog<Void> dialog = new Dialog<>();
         dialog.setTitle("Seal a Secret");
@@ -5321,7 +5930,7 @@ public class MainView extends BorderPane {
             return;
         }
         javafx.stage.Window owner = getScene() != null ? getScene().getWindow() : null;
-        String inferredNs = allNsMode.get() ? "" : effectiveNamespace();
+        String inferredNs = allNsMode.get() ? "" : scopeNamespace();
 
         Dialog<ButtonType> dialog = new Dialog<>();
         dialog.setTitle("New Secret");
@@ -5655,17 +6264,15 @@ public class MainView extends BorderPane {
 
     // --- port forwarding --------------------------------------------------------------------
 
-    private void openPortForwardDialog(String pod) {
-        if (pod == null || pod.isEmpty()) {
-            return;
-        }
+    private void openPortForwardDialog(ResourceRef ref) {
         ContextInfo ctx = contextBox.getValue();
-        if (ctx == null) {
+        if (ref == null || ctx == null) {
             return;
         }
-        String ns = namespaceBox.getValue();
+        String ns = ref.namespace();
+        String pod = ref.name();
         status("Reading ports for " + pod + "…");
-        runAsync(() -> service.listPodPorts(ctx.name(), ns, pod),
+        runAsync(() -> service.listPodPorts(ref.context(), ns, pod),
                 ports -> showForwardConfig(ctx, ns, pod, ports));
     }
 
@@ -5856,16 +6463,13 @@ public class MainView extends BorderPane {
         return alert.showAndWait().filter(b -> b == ButtonType.OK).isPresent();
     }
 
-    private void copyYaml(ResourceKind kind, String name) {
-        if (name == null || name.isEmpty()) {
+    private void copyYaml(ResourceRef ref) {
+        if (ref == null) {
             return;
         }
-        ContextInfo ctx = contextBox.getValue();
-        if (ctx == null) {
-            return;
-        }
+        String name = ref.name();
         status("Copying YAML for " + name + "…");
-        runAsync(() -> service.describeYaml(ctx.name(), namespaceBox.getValue(), kind, name),
+        runAsync(() -> service.describeYaml(ref.context(), ref.namespace(), ref.kind(), name),
                 yaml -> {
                     copyToClipboard(yaml);
                     status("Copied YAML for " + name + " to clipboard.");
@@ -5927,14 +6531,45 @@ public class MainView extends BorderPane {
     /** The namespace a row belongs to: its Namespace column in all-namespaces mode, else the box. */
     private String namespaceOfRow(List<String> row) {
         if (allNsMode.get()) {
-            return row != null && !row.isEmpty() ? row.get(0) : effectiveNamespace();
+            return row != null && !row.isEmpty() ? row.get(0) : scopeNamespace();
         }
-        return effectiveNamespace();
+        return scopeNamespace();
     }
 
     private String safeNamespace() {
         String ns = namespaceBox.getValue();
         return ns == null ? "" : ns;
+    }
+
+    /**
+     * The identity of the resource a table row shows. The one place that knows how rows are laid out
+     * (Namespace column prepended in All / multi-namespace mode), so actions never guess the namespace.
+     */
+    private ResourceRef refOf(List<String> row) {
+        ContextInfo ctx = contextBox.getValue();
+        if (ctx == null || row == null) {
+            return null;
+        }
+        String name = nameOfRow(row);
+        if (name == null || name.isEmpty()) {
+            return null;
+        }
+        String ns = currentKind.namespaced() ? namespaceOfRow(row) : "";
+        return new ResourceRef(ctx.name(), ns, currentKind, name);
+    }
+
+    /** A ref for something named by the single-namespace views (topology, navigation, MCP follow). */
+    private ResourceRef refInScope(ResourceKind kind, String name) {
+        ContextInfo ctx = contextBox.getValue();
+        if (ctx == null || name == null || name.isEmpty()) {
+            return null;
+        }
+        return new ResourceRef(ctx.name(), kind.namespaced() ? scopeNamespace() : "", kind, name);
+    }
+
+    /** The namespace of the resource open in the details pane (captured when it was opened). */
+    private String detailNs() {
+        return detailRef != null ? detailRef.namespace() : scopeNamespace();
     }
 
     // --- data loading -----------------------------------------------------------------------
@@ -6015,10 +6650,14 @@ public class MainView extends BorderPane {
         });
     }
 
-    /** The namespace to act on: the box value, or the kubeconfig context's namespace if it's blank. */
-    private String effectiveNamespace() {
+    /**
+     * The namespace that scopes list loading and create/apply flows: the box value, or the kubeconfig
+     * context's namespace when the box is blank or shows a combined (All / multi) selection. Actions on an
+     * existing resource must NOT use this — they take the row's {@link ResourceRef} instead.
+     */
+    private String scopeNamespace() {
         String ns = namespaceBox.getValue();
-        if (ns != null && !ns.isBlank()) {
+        if (ns != null && !ns.isBlank() && !ALL_NAMESPACES.equals(ns) && nsSubset == null) {
             return ns;
         }
         ContextInfo ctx = contextBox.getValue();
@@ -6034,7 +6673,7 @@ public class MainView extends BorderPane {
             loadAcrossNamespaces(ctx);
             return;
         }
-        String ns = effectiveNamespace();
+        String ns = scopeNamespace();
         if (currentKind.namespaced() && (ns == null || ns.isBlank())) {
             status("Type your namespace in the Namespace box to load "
                     + currentKind.label().toLowerCase() + ".");
@@ -6058,6 +6697,9 @@ public class MainView extends BorderPane {
 
     /** The namespaces to search in "All namespaces" mode: everything in the dropdown but the sentinel. */
     private List<String> listedNamespaces() {
+        if (nsSubset != null) {
+            return new ArrayList<>(nsSubset);
+        }
         List<String> out = new ArrayList<>();
         for (String s : namespaceBox.getItems()) {
             if (!ALL_NAMESPACES.equals(s) && s != null && !s.isBlank()) {
@@ -6065,6 +6707,119 @@ public class MainView extends BorderPane {
             }
         }
         return out;
+    }
+
+    private static String subsetLabel(List<String> nss) {
+        return "▣ " + nss.size() + " namespaces";
+    }
+
+    /** Dialog to tick several namespaces; 1 = plain selection, 2+ = combined read-only view. */
+    private void pickNamespaces() {
+        List<String> all = new ArrayList<>();
+        for (String s : namespaceBox.getItems()) {
+            if (!ALL_NAMESPACES.equals(s) && s != null && !s.isBlank()) {
+                all.add(s);
+            }
+        }
+        if (all.size() < 2) {
+            status("Only one namespace is available.");
+            return;
+        }
+        java.util.Set<String> picked = new java.util.LinkedHashSet<>();
+        if (nsSubset != null) {
+            picked.addAll(nsSubset);
+        } else if (namespaceBox.getValue() != null && all.contains(namespaceBox.getValue())) {
+            picked.add(namespaceBox.getValue());
+        }
+
+        TextField filter = new TextField();
+        filter.setPromptText("Filter…");
+        javafx.collections.transformation.FilteredList<String> shown =
+                new javafx.collections.transformation.FilteredList<>(FXCollections.observableArrayList(all));
+        filter.textProperty().addListener((o, a, b) -> {
+            String q = b == null ? "" : b.toLowerCase();
+            shown.setPredicate(s -> q.isEmpty() || s.toLowerCase().contains(q));
+        });
+        Label count = new Label();
+        Runnable updateCount = () -> count.setText(picked.size() + " of " + all.size() + " selected");
+        updateCount.run();
+        ListView<String> list = new ListView<>(shown);
+        list.setPrefSize(320, 360);
+        list.setCellFactory(lv -> new javafx.scene.control.ListCell<>() {
+            private final CheckBox cb = new CheckBox();
+            {
+                cb.setOnAction(e -> {
+                    String item = getItem();
+                    if (item == null) {
+                        return;
+                    }
+                    if (cb.isSelected()) {
+                        picked.add(item);
+                    } else {
+                        picked.remove(item);
+                    }
+                    updateCount.run();
+                });
+            }
+            @Override protected void updateItem(String item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) {
+                    setGraphic(null);
+                } else {
+                    cb.setText(item);
+                    cb.setSelected(picked.contains(item));
+                    setGraphic(cb);
+                }
+            }
+        });
+        Button selectShown = new Button("Select shown");
+        selectShown.setOnAction(e -> {
+            picked.addAll(shown);
+            list.refresh();
+            updateCount.run();
+        });
+        Button clear = new Button("Clear");
+        clear.setOnAction(e -> {
+            picked.clear();
+            list.refresh();
+            updateCount.run();
+        });
+        HBox tools = new HBox(8, selectShown, clear, count);
+        tools.setAlignment(Pos.CENTER_LEFT);
+
+        Dialog<ButtonType> dialog = new Dialog<>();
+        dialog.setTitle("Select namespaces");
+        if (getScene() != null) {
+            dialog.initOwner(getScene().getWindow());
+        }
+        dialog.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
+        VBox box = new VBox(8, filter, list, tools);
+        box.setPadding(new Insets(4));
+        dialog.getDialogPane().setContent(box);
+        if (dialog.showAndWait().orElse(ButtonType.CANCEL) != ButtonType.OK || picked.isEmpty()) {
+            return;
+        }
+        List<String> chosen = new ArrayList<>();
+        for (String s : all) { // keep the cluster's order
+            if (picked.contains(s)) {
+                chosen.add(s);
+            }
+        }
+        if (chosen.size() == 1) {
+            nsSubset = null;
+            namespaceBox.setValue(chosen.get(0));
+        } else if (chosen.size() == all.size()) {
+            nsSubset = null;
+            namespaceBox.setValue(ALL_NAMESPACES);
+        } else {
+            nsSubset = chosen;
+            String label = subsetLabel(chosen);
+            if (label.equals(namespaceBox.getValue())) {
+                onSelectionChanged(); // same label, different members: no value change to fire it
+            } else {
+                namespaceBox.setValue(label);
+            }
+        }
     }
 
     private void loadAcrossNamespaces(ContextInfo ctx) {
@@ -6081,33 +6836,8 @@ public class MainView extends BorderPane {
             renderTable(data);
             applyFilter();
             status(data.rows().size() + " " + kind.label().toLowerCase() + " across "
-                    + nss.size() + " namespaces.  (Read-only — pick a namespace to act on one.)");
+                    + nss.size() + " namespaces.  (Right-click a row to act on it in its own namespace.)");
         });
-    }
-
-    /** Read-only YAML viewer for a resource in a specific namespace (used from All-namespaces mode). */
-    private void openYamlDialog(ResourceKind kind, String name, String ns) {
-        if (name == null || name.isBlank()) {
-            return;
-        }
-        ContextInfo ctx = contextBox.getValue();
-        if (ctx == null) {
-            return;
-        }
-        TextArea yaml = new TextArea("Loading…");
-        yaml.setEditable(false);
-        yaml.getStyleClass().add("yaml-area");
-        yaml.setPrefSize(700, 540);
-
-        Dialog<ButtonType> dialog = new Dialog<>();
-        dialog.setTitle(kind.label() + ": " + name + "  (" + ns + ")");
-        if (getScene() != null) {
-            dialog.initOwner(getScene().getWindow());
-        }
-        dialog.getDialogPane().getButtonTypes().add(ButtonType.CLOSE);
-        dialog.getDialogPane().setContent(yaml);
-        runAsync(() -> service.describeYaml(ctx.name(), ns, kind, name), yaml::setText);
-        dialog.showAndWait();
     }
 
     // --- live updates (watches) -------------------------------------------------------------
@@ -6118,7 +6848,10 @@ public class MainView extends BorderPane {
         clearWorkloadFilter();
         ContextInfo c = contextBox.getValue();
         String ns = namespaceBox.getValue();
-        boolean sentinel = ALL_NAMESPACES.equals(ns);
+        if (nsSubset != null && !subsetLabel(nsSubset).equals(ns)) {
+            nsSubset = null; // the user picked/typed something else
+        }
+        boolean sentinel = ALL_NAMESPACES.equals(ns) || nsSubset != null;
         // All-namespaces behavior only applies to namespaced kinds (Nodes etc. ignore it).
         allNsMode.set(sentinel && currentKind.namespaced());
         settings.lastContext = c != null ? c.name() : null;
@@ -6130,7 +6863,7 @@ public class MainView extends BorderPane {
             }
         }
         saveSettings();
-        refreshPermissions(c, effectiveNamespace());
+        refreshPermissions(c, scopeNamespace());
         switch (currentView) {
             case TOPOLOGY -> loadTopology();
             case HEALTH -> loadHealth();
@@ -7059,38 +7792,54 @@ public class MainView extends BorderPane {
      * Switch to the resource list for {@code kind}, then (once it loads) select the named row and open
      * its details panel — used to deep-link from the Overview's unhealthy-pods list.
      */
+    /**
+     * Navigation targets live in one namespace's table, so before jumping, narrow the selector to the
+     * namespace of the resource we came from (a no-op when it is already the selected one).
+     */
+    private void scopeToNamespace(String ns) {
+        if (ns == null || ns.isBlank() || ns.equals(namespaceBox.getValue())) {
+            return;
+        }
+        nsSubset = null;
+        namespaceBox.setOnAction(null); // the navigation that follows reloads exactly once
+        namespaceBox.setValue(ns);
+        namespaceBox.setOnAction(e -> onSelectionChanged());
+    }
+
     private void openInResourceView(ResourceKind kind, String name) {
         pendingSelectName = name;
         selectKind(kind); // sets the view + triggers an async table load; applyPendingSelection runs after
     }
 
     /** Pod menu: jump to the workload that owns this pod (Deployment/StatefulSet/DaemonSet/Job). */
-    private void goToOwnerAction(String podName) {
-        ContextInfo ctx = contextBox.getValue();
-        String ns = effectiveNamespace();
-        if (ctx == null || podName == null || podName.isBlank() || ns == null || ns.isBlank()) {
+    private void goToOwnerAction(ResourceRef pod) {
+        if (pod == null || pod.namespace().isBlank()) {
             return;
         }
-        runAsync(() -> service.ownerWorkload(ctx.name(), ns, podName), ref -> {
+        String ns = pod.namespace();
+        String podName = pod.name();
+        runAsync(() -> service.ownerWorkload(pod.context(), ns, podName), ref -> {
             if (ref == null) {
                 status("“" + podName + "” has no controller to jump to (it's a bare pod).");
             } else {
+                scopeToNamespace(ns);
                 openInResourceView(ref.kind(), ref.name());
             }
         });
     }
 
     /** Pod menu: jump to the Service(s) whose selector matches this pod's labels. */
-    private void goToServiceAction(String podName) {
-        ContextInfo ctx = contextBox.getValue();
-        String ns = effectiveNamespace();
-        if (ctx == null || podName == null || podName.isBlank() || ns == null || ns.isBlank()) {
+    private void goToServiceAction(ResourceRef pod) {
+        if (pod == null || pod.namespace().isBlank()) {
             return;
         }
-        runAsync(() -> service.servicesForPod(ctx.name(), ns, podName), svcs -> {
+        String ns = pod.namespace();
+        String podName = pod.name();
+        runAsync(() -> service.servicesForPod(pod.context(), ns, podName), svcs -> {
             if (svcs == null || svcs.isEmpty()) {
                 status("No Service selects “" + podName + "”.");
             } else if (svcs.size() == 1) {
+                scopeToNamespace(ns);
                 openInResourceView(ResourceKind.SERVICES, svcs.get(0));
             } else {
                 ChoiceDialog<String> dlg = new ChoiceDialog<>(svcs.get(0), svcs);
@@ -7100,28 +7849,33 @@ public class MainView extends BorderPane {
                 if (getScene() != null) {
                     dlg.initOwner(getScene().getWindow());
                 }
-                dlg.showAndWait().ifPresent(s -> openInResourceView(ResourceKind.SERVICES, s));
+                dlg.showAndWait().ifPresent(s -> {
+                    scopeToNamespace(ns);
+                    openInResourceView(ResourceKind.SERVICES, s);
+                });
             }
         });
     }
 
     /** Workload menu: switch to Pods filtered to just the pods this workload owns (its label selector). */
-    private void showPodsForWorkload(ResourceKind kind, String name) {
-        ContextInfo ctx = contextBox.getValue();
-        String ns = effectiveNamespace();
-        if (ctx == null || name == null || name.isBlank()) {
+    private void showPodsForWorkload(ResourceRef workload) {
+        if (workload == null) {
             return;
         }
-        if (ns == null || ns.isBlank()) {
+        ResourceKind kind = workload.kind();
+        String name = workload.name();
+        String ns = workload.namespace();
+        if (ns.isBlank()) {
             status("Pick a namespace first to list a workload's pods.");
             return;
         }
         status("Finding pods of " + singularKind(kind) + " " + name + "…");
-        runAsync(() -> service.podsForWorkload(ctx.name(), ns, kind, name), names -> {
+        runAsync(() -> service.podsForWorkload(workload.context(), ns, kind, name), names -> {
             if (names == null || names.isEmpty()) {
                 status(singularKind(kind) + " “" + name + "” has no matching pods.");
                 return;
             }
+            scopeToNamespace(ns);
             selectKind(ResourceKind.PODS); // clears any prior filter, starts the async pod load
             // Set the snapshot AFTER selectKind so it survives for the pending async load's applyFilter.
             workloadPodFilter = new HashSet<>(names);
@@ -7269,12 +8023,12 @@ public class MainView extends BorderPane {
             return;
         }
         String ns = namespaceBox.getValue();
-        if (ALL_NAMESPACES.equals(ns)) {
+        if (ALL_NAMESPACES.equals(ns) || nsSubset != null) {
             status("Pick a single namespace to view its events.");
             return;
         }
         if (ns == null || ns.isBlank()) {
-            ns = effectiveNamespace();
+            ns = scopeNamespace();
         }
         if (ns == null || ns.isBlank()) {
             status("No namespace selected.");
@@ -7773,15 +8527,20 @@ public class MainView extends BorderPane {
             return;
         }
         String nsSel = namespaceBox.getValue();
-        boolean all = allNsMode.get() || ALL_NAMESPACES.equals(nsSel);
+        List<String> subset = nsSubset;
+        boolean all = subset != null || allNsMode.get() || ALL_NAMESPACES.equals(nsSel);
         String ns = all ? "" : nsSel;
-        String scope = all ? "all namespaces" : (ns == null || ns.isBlank() ? "all namespaces" : ns);
+        String scope = subset != null ? subset.size() + " namespaces"
+                : all ? "all namespaces" : (ns == null || ns.isBlank() ? "all namespaces" : ns);
         contentTitle.setText("Helm releases · " + scope);
         helmSummary.setText("Loading…");
         status("Loading Helm releases…");
         helmTable.getSelectionModel().clearSelection();
         showHelmRelease(null);
-        runAsync(() -> service.listHelmReleases(ctx.name(), ns), releases -> {
+        runAsync(() -> {
+            var rs = service.listHelmReleases(ctx.name(), ns);
+            return subset == null ? rs : rs.stream().filter(r -> subset.contains(r.namespace())).toList();
+        }, releases -> {
             helmAllReleases = releases;
             helmApplyFilter();
             helmSummary.setText(releases.size() + " release" + (releases.size() == 1 ? "" : "s")
@@ -7918,35 +8677,35 @@ public class MainView extends BorderPane {
 
         if (kind == ResourceKind.DEPLOYMENTS) {
             MenuItem restart = new MenuItem("Restart (rollout)");
-            restart.setOnAction(e -> restartAction(name));
+            restart.setOnAction(e -> restartAction(refInScope(kind, name)));
             MenuItem scale = new MenuItem("Scale…");
-            scale.setOnAction(e -> scaleAction(name));
+            scale.setOnAction(e -> scaleAction(refInScope(kind, name)));
             MenuItem history = new MenuItem("↶ Rollout history / rollback…");
             history.setOnAction(e -> openDetails(kind, name, null, historyTab));
             menu.getItems().addAll(restart, scale, history);
         }
         if (kind == ResourceKind.PODS) {
             MenuItem restartPod = new MenuItem("Restart (recreate)");
-            restartPod.setOnAction(e -> restartPodAction(name));
+            restartPod.setOnAction(e -> restartPodAction(refInScope(kind, name)));
             MenuItem portForward = new MenuItem("Port forward…");
-            portForward.setOnAction(e -> openPortForwardDialog(name));
+            portForward.setOnAction(e -> openPortForwardDialog(refInScope(kind, name)));
             menu.getItems().addAll(restartPod, portForward);
         }
         if (kind == ResourceKind.SECRETS) {
             MenuItem seal = new MenuItem("🔒 Seal as SealedSecret…");
-            seal.setOnAction(e -> sealExistingSecret(name));
+            seal.setOnAction(e -> sealExistingSecret(refInScope(kind, name)));
             menu.getItems().add(seal);
         }
         if (kind == ResourceKind.SEALEDSECRETS) {
             MenuItem reseal = new MenuItem("🔒 Re-seal / edit…");
-            reseal.setOnAction(e -> resealSealedSecret(name));
+            reseal.setOnAction(e -> resealSealedSecret(refInScope(kind, name)));
             menu.getItems().add(reseal);
         }
 
         MenuItem copyName = new MenuItem("Copy name");
         copyName.setOnAction(e -> copyToClipboard(name));
         MenuItem copyYaml = new MenuItem("Copy YAML");
-        copyYaml.setOnAction(e -> copyYaml(kind, name));
+        copyYaml.setOnAction(e -> copyYaml(refInScope(kind, name)));
         MenuItem delete = new MenuItem("Delete");
         delete.getStyleClass().add("danger-item");
         delete.setOnAction(e -> deleteAction(kind, name));
@@ -7983,7 +8742,7 @@ public class MainView extends BorderPane {
         if (ctx == null) {
             return;
         }
-        String ns = effectiveNamespace();
+        String ns = scopeNamespace();
         if (currentKind.namespaced() && (ns == null || ns.isBlank())) {
             return;
         }
