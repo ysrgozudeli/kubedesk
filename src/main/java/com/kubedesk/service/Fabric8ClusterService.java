@@ -1092,6 +1092,72 @@ public class Fabric8ClusterService implements ClusterService {
     }
 
     @Override
+    public void setCronJobSuspended(String context, String namespace, String name, boolean suspended) {
+        try (KubernetesClient client = clientFor(context)) {
+            var cj = client.batch().v1().cronjobs().inNamespace(namespace).withName(name);
+            if (cj.get() == null) {
+                throw new ClusterException("CronJob " + name + " no longer exists.");
+            }
+            cj.edit(c -> new io.fabric8.kubernetes.api.model.batch.v1.CronJobBuilder(c)
+                    .editSpec().withSuspend(suspended).endSpec().build());
+        } catch (ClusterException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ClusterException("Could not " + (suspended ? "suspend " : "resume ") + name + ": "
+                    + rootMessage(e), e);
+        }
+    }
+
+    @Override
+    public String triggerCronJob(String context, String namespace, String name) {
+        try (KubernetesClient client = clientFor(context)) {
+            var cj = client.batch().v1().cronjobs().inNamespace(namespace).withName(name).get();
+            if (cj == null) {
+                throw new ClusterException("CronJob " + name + " no longer exists.");
+            }
+            var tmpl = cj.getSpec() == null ? null : cj.getSpec().getJobTemplate();
+            if (tmpl == null || tmpl.getSpec() == null) {
+                throw new ClusterException("CronJob " + name + " has no job template.");
+            }
+            // Same shape kubectl uses: <cronjob>-manual-<suffix>, marked as a manual instantiation and
+            // owned by the CronJob (so deleting the CronJob cleans it up and history limits apply).
+            String suffix = Long.toString(System.currentTimeMillis() / 1000, 36);
+            String base = name.length() > 45 ? name.substring(0, 45) : name;
+            String jobName = base + "-manual-" + suffix;
+            var meta = tmpl.getMetadata();
+            Map<String, String> annotations = new java.util.HashMap<>();
+            if (meta != null && meta.getAnnotations() != null) {
+                annotations.putAll(meta.getAnnotations());
+            }
+            annotations.put("cronjob.kubernetes.io/instantiate", "manual");
+            Map<String, String> labels = new java.util.HashMap<>();
+            if (meta != null && meta.getLabels() != null) {
+                labels.putAll(meta.getLabels());
+            }
+            var job = new io.fabric8.kubernetes.api.model.batch.v1.JobBuilder()
+                    .withNewMetadata()
+                    .withName(jobName)
+                    .withNamespace(namespace)
+                    .withLabels(labels)
+                    .withAnnotations(annotations)
+                    .addNewOwnerReference()
+                    .withApiVersion("batch/v1").withKind("CronJob")
+                    .withName(cj.getMetadata().getName()).withUid(cj.getMetadata().getUid())
+                    .withController(true).withBlockOwnerDeletion(true)
+                    .endOwnerReference()
+                    .endMetadata()
+                    .withSpec(tmpl.getSpec())
+                    .build();
+            client.batch().v1().jobs().inNamespace(namespace).resource(job).create();
+            return jobName;
+        } catch (ClusterException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ClusterException("Could not trigger " + name + ": " + rootMessage(e), e);
+        }
+    }
+
+    @Override
     public void restartDeployment(String context, String namespace, String name) {
         try (KubernetesClient client = clientFor(context)) {
             client.apps().deployments().inNamespace(namespace).withName(name).rolling().restart();

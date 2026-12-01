@@ -3,6 +3,19 @@
 All notable changes to KubeDesk are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.30.3] - 2026-12-01
+
+### Added
+- **CronJob actions: Run now, Suspend, Resume.** On a CronJob's row menu and details Actions menu. **Run now**
+  creates a Job from the CronJob's template (like `kubectl create job --from=cronjob/NAME`, owned by the CronJob and
+  marked as a manual run) and works even while it is suspended. **Suspend / Resume** toggle `spec.suspend`
+  (Suspend asks for confirmation; only the applicable one shows in the row menu). RBAC-aware.
+
+### Fixed
+- **Seal dialog: the Seal button could be off-screen.** On shorter displays the button was pushed below the
+  visible area until the dialog was maximized. It now also sits next to **Attach a file…** / **Insert example**
+  and is pinned in the dialog's button bar, and the dialog sizes itself to the screen.
+
 ## [1.30.2] - 2026-11-30
 
 ### Added

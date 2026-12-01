@@ -262,6 +262,15 @@ public interface ClusterService {
      */
     int cleanupPods(String context, String namespace, java.util.Set<String> phases, boolean dryRun);
 
+    /** Suspend or resume a CronJob by setting {@code spec.suspend} (idempotent). */
+    void setCronJobSuspended(String context, String namespace, String name, boolean suspended);
+
+    /**
+     * Run a CronJob once, right now, without touching its schedule — like
+     * {@code kubectl create job --from=cronjob/NAME}. Returns the new Job's name.
+     */
+    String triggerCronJob(String context, String namespace, String name);
+
     /** Trigger a rolling restart of a Deployment (à la {@code kubectl rollout restart}). */
     void restartDeployment(String context, String namespace, String name);
 

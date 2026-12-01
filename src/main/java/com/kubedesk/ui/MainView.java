@@ -2018,6 +2018,13 @@ public class MainView extends BorderPane {
         MenuItem history = new MenuItem("↶ Rollout history / rollback…");
         history.setOnAction(e -> openDetails(currentKind, resourceName(row.getItem()), row.getItem(), historyTab));
 
+        MenuItem cronTrigger = new MenuItem("▶ Run now (trigger)…");
+        cronTrigger.setOnAction(e -> cronTriggerAction(resourceName(row.getItem())));
+        MenuItem cronSuspend = new MenuItem("⏸ Suspend");
+        cronSuspend.setOnAction(e -> cronSuspendAction(resourceName(row.getItem()), true));
+        MenuItem cronResume = new MenuItem("⏵ Resume");
+        cronResume.setOnAction(e -> cronSuspendAction(resourceName(row.getItem()), false));
+
         MenuItem delete = new MenuItem("Delete");
         delete.getStyleClass().add("danger-item");
         delete.setOnAction(e -> deleteAction(currentKind, resourceName(row.getItem())));
@@ -2025,7 +2032,8 @@ public class MainView extends BorderPane {
         ContextMenu menu = new ContextMenu(details, yaml, events, logs, portForward,
                 goToOwner, goToService, showPods, seal, reseal, explainSchedule,
                 new SeparatorMenuItem(), copyName, copyYaml,
-                new SeparatorMenuItem(), restart, restartPod, scale, history, delete);
+                new SeparatorMenuItem(), restart, restartPod, scale, history,
+                cronTrigger, cronSuspend, cronResume, delete);
         menu.setOnShowing(e -> {
             // Tailor the menu to the resource kind: hide (not just disable) what doesn't apply.
             boolean isPod = currentKind == ResourceKind.PODS;
@@ -2058,6 +2066,15 @@ public class MainView extends BorderPane {
                     || currentPermissions.can(g, r, "update");
             restart.setDisable(!canPatch);
             scale.setDisable(!canPatch);
+            // CronJobs: Run now / Suspend / Resume (only the applicable one of Suspend/Resume shows).
+            boolean isCron = currentKind == ResourceKind.CRONJOBS;
+            boolean suspended = isCron && "True".equals(cellValue(row.getItem(), "Suspend"));
+            cronTrigger.setVisible(isCron);
+            cronSuspend.setVisible(isCron && !suspended);
+            cronResume.setVisible(isCron && suspended);
+            cronTrigger.setDisable(!currentPermissions.can("batch", "jobs", "create"));
+            cronSuspend.setDisable(!canPatch);
+            cronResume.setDisable(!canPatch);
         });
 
         // A read-only menu for "All namespaces" mode (act on a resource by picking its namespace).
@@ -3728,6 +3745,18 @@ public class MainView extends BorderPane {
             scale.setDisable(!canPatch);
             detailsActionsBtn.getItems().addAll(restart, scale);
         }
+        if (kind == ResourceKind.CRONJOBS) {
+            MenuItem trigger = new MenuItem("▶ Run now (trigger)…");
+            trigger.setOnAction(e -> cronTriggerAction(name));
+            trigger.setDisable(!currentPermissions.can("batch", "jobs", "create"));
+            MenuItem suspend = new MenuItem("⏸ Suspend");
+            suspend.setOnAction(e -> cronSuspendAction(name, true));
+            suspend.setDisable(!canPatch);
+            MenuItem resume = new MenuItem("⏵ Resume");
+            resume.setOnAction(e -> cronSuspendAction(name, false));
+            resume.setDisable(!canPatch);
+            detailsActionsBtn.getItems().addAll(trigger, suspend, resume);
+        }
         if (kind == ResourceKind.PODS) {
             MenuItem restartPod = new MenuItem("Restart (recreate)");
             restartPod.setOnAction(e -> restartPodAction(name));
@@ -3838,6 +3867,43 @@ public class MainView extends BorderPane {
                 afterMutation();
             });
         });
+    }
+
+    /** Suspend ({@code true}) or resume ({@code false}) a CronJob. */
+    private void cronSuspendAction(String name, boolean suspend) {
+        ContextInfo ctx = contextBox.getValue();
+        if (name == null || name.isEmpty() || ctx == null) {
+            return;
+        }
+        String ns = namespaceBox.getValue();
+        if (suspend && !confirm("Suspend CronJob?", "Stop \"" + name + "\" from creating new Jobs?\n\n"
+                + "Jobs already running are not affected. You can resume it at any time.")) {
+            return;
+        }
+        status((suspend ? "Suspending " : "Resuming ") + name + "…");
+        runAsyncVoid(() -> service.setCronJobSuspended(ctx.name(), ns, name, suspend),
+                () -> {
+                    status(name + (suspend ? " suspended." : " resumed — it will run on its next schedule."));
+                    afterMutation();
+                });
+    }
+
+    /** Run a CronJob once now (its schedule is untouched). */
+    private void cronTriggerAction(String name) {
+        ContextInfo ctx = contextBox.getValue();
+        if (name == null || name.isEmpty() || ctx == null) {
+            return;
+        }
+        String ns = namespaceBox.getValue();
+        if (!confirm("Run CronJob now?", "Create a Job from \"" + name + "\" in \"" + ns + "\" and run it "
+                + "right away?\n\nThe schedule isn't changed" + "; works even while the CronJob is suspended.")) {
+            return;
+        }
+        status("Triggering " + name + "…");
+        runAsyncVoid(() -> {
+            String job = service.triggerCronJob(ctx.name(), ns, name);
+            Platform.runLater(() -> status("Created Job " + job + " from " + name + "."));
+        }, this::afterMutation);
     }
 
     private void restartAction(String name) {
@@ -4755,7 +4821,10 @@ public class MainView extends BorderPane {
         if (owner != null) {
             dialog.initOwner(owner);
         }
-        dialog.getDialogPane().getButtonTypes().add(ButtonType.CLOSE);
+        // The Seal action lives in the dialog's own button bar, which is always pinned at the bottom —
+        // inside the scrolling/split content it could be pushed off-screen on smaller displays.
+        ButtonType sealType = new ButtonType("🔒 Seal →", ButtonBar.ButtonData.OK_DONE);
+        dialog.getDialogPane().getButtonTypes().addAll(sealType, ButtonType.CLOSE);
 
         Label intro = new Label("Turn secret values into an encrypted SealedSecret that's safe to commit "
                 + "to Git. Each value can be typed, or loaded from a file (e.g. a .json or .p12). Nothing "
@@ -4990,7 +5059,13 @@ public class MainView extends BorderPane {
                 + "username=admin\npassword=s3cr3t\napi-key: abc123\n"
                 + "For binary or multi-line values, use Attach a file.");
         dataHint.getStyleClass().add("muted");
-        VBox dataSection = new VBox(8, dataLabel, dataHint, valuesArea, attachList, attachBtn);
+        Button sealInlineForm = new Button("🔒 Seal →");
+        sealInlineForm.getStyleClass().add("accent-button");
+        Region attachSpacer = new Region();
+        HBox.setHgrow(attachSpacer, Priority.ALWAYS);
+        HBox attachRow = new HBox(8, attachBtn, attachSpacer, sealInlineForm);
+        attachRow.setAlignment(Pos.CENTER_LEFT);
+        VBox dataSection = new VBox(8, dataLabel, dataHint, valuesArea, attachList, attachRow);
         dataSection.getStyleClass().add("form-section");
 
         // --- alternative input: paste a whole Secret manifest (kubeseal-style) ---
@@ -5006,7 +5081,13 @@ public class MainView extends BorderPane {
         Button insertExample = new Button("Insert example");
         insertExample.setTooltip(new Tooltip("Fill in a sample Secret you can edit"));
         insertExample.setOnAction(e -> yamlArea.setText(SAMPLE_SECRET_YAML));
-        VBox yamlBox = new VBox(8, yamlHint, insertExample, yamlArea);
+        Button sealInlineYaml = new Button("🔒 Seal →");
+        sealInlineYaml.getStyleClass().add("accent-button");
+        Region exampleSpacer = new Region();
+        HBox.setHgrow(exampleSpacer, Priority.ALWAYS);
+        HBox exampleRow = new HBox(8, insertExample, exampleSpacer, sealInlineYaml);
+        exampleRow.setAlignment(Pos.CENTER_LEFT);
+        VBox yamlBox = new VBox(8, yamlHint, exampleRow, yamlArea);
         yamlBox.getStyleClass().add("form-section");
 
         // The two input layouts; one is shown at a time based on the mode toggle.
@@ -5078,11 +5159,17 @@ public class MainView extends BorderPane {
         });
 
         // --- seal action ---
-        Button sealBtn = new Button("🔒 Seal →");
-        sealBtn.getStyleClass().add("accent-button");
-        Region sealSpacer = new Region();
-        HBox.setHgrow(sealSpacer, Priority.ALWAYS);
-        HBox sealBar = new HBox(8, sealSpacer, sealBtn);
+        // A hidden button holds the seal logic; the pinned dialog button below fires it (and, being a
+        // dialog button, must not close the dialog).
+        Button sealBtn = new Button();
+        Button sealDialogBtn = (Button) dialog.getDialogPane().lookupButton(sealType);
+        sealDialogBtn.getStyleClass().add("accent-button");
+        sealInlineForm.setOnAction(e -> sealBtn.fire());
+        sealInlineYaml.setOnAction(e -> sealBtn.fire());
+        sealDialogBtn.addEventFilter(javafx.event.ActionEvent.ACTION, ev -> {
+            ev.consume();
+            sealBtn.fire();
+        });
         sealBtn.setOnAction(e -> {
             String name;
             String ns;
@@ -5192,7 +5279,7 @@ public class MainView extends BorderPane {
         VBox inputStack = new VBox(14, formBox, yamlBox);
         VBox.setVgrow(formBox, Priority.ALWAYS);
         VBox.setVgrow(yamlBox, Priority.ALWAYS);
-        VBox inputPane = new VBox(10, inputStack, sealBar);
+        VBox inputPane = new VBox(10, inputStack);
         VBox.setVgrow(inputStack, Priority.ALWAYS);
         inputPane.setMinHeight(0);
         outputSection.setMinHeight(0);
@@ -5202,7 +5289,9 @@ public class MainView extends BorderPane {
         VBox content = new VBox(14, topConfig, ioSplit);
         VBox.setVgrow(ioSplit, Priority.ALWAYS);
         content.setMinHeight(0);
-        content.setPrefSize(680, 640);
+        // Fit the visible screen (minus title bar / button bar / taskbar) so nothing is clipped by default.
+        double maxH = javafx.stage.Screen.getPrimary().getVisualBounds().getHeight() - 190;
+        content.setPrefSize(680, Math.max(380, Math.min(640, maxH)));
         content.setPadding(new Insets(10));
         dialog.getDialogPane().setContent(content);
 
