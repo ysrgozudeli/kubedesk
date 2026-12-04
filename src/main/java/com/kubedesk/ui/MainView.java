@@ -581,13 +581,24 @@ public class MainView extends BorderPane {
         desc.setWrapText(true);
         desc.setMaxWidth(360);
 
+        Hyperlink site = new Hyperlink("maislog.dev");
+        site.setOnAction(e -> openInBrowser("https://maislog.dev"));
         Hyperlink repo = new Hyperlink("github.com/ysrgozudeli/kubedesk");
         repo.setOnAction(e -> openInBrowser("https://github.com/ysrgozudeli/kubedesk"));
+        Hyperlink notes = new Hyperlink("Release notes");
+        notes.setOnAction(e -> openInBrowser("https://github.com/ysrgozudeli/kubedesk/releases"));
+        HBox links = new HBox(4, site, new Label("·"), repo, new Label("·"), notes);
+        links.setAlignment(Pos.CENTER_LEFT);
 
-        Label license = new Label("MIT License © Yasar Gozudeli");
+        Label runtime = new Label("Java " + System.getProperty("java.version")
+                + "  ·  JavaFX " + System.getProperty("javafx.runtime.version", "?")
+                + "  ·  " + System.getProperty("os.name") + " " + System.getProperty("os.arch"));
+        runtime.getStyleClass().add("muted");
+
+        Label license = new Label("A MaisLog developer tool  ·  MIT License © Yasar Gozudeli");
         license.getStyleClass().add("muted");
 
-        VBox box = new VBox(8, desc, repo, license);
+        VBox box = new VBox(8, desc, links, runtime, license);
         box.setPadding(new Insets(12, 4, 4, 4));
         dlg.getDialogPane().setContent(box);
         dlg.getDialogPane().getButtonTypes().add(ButtonType.CLOSE);
