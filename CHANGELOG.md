@@ -3,6 +3,12 @@
 All notable changes to KubeDesk are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.31.1] - 2026-12-04
+
+### Changed
+- **About dialog.** Now links to maislog.dev and the release notes, shows the Java, JavaFX and OS versions
+  (handy for bug reports), and credits KubeDesk as a MaisLog developer tool.
+
 ## [1.31.0] - 2026-12-01
 
 ### Added
