@@ -3,6 +3,13 @@
 All notable changes to KubeDesk are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.31.2] - 2026-12-05
+
+### Security
+- **Bundled Java runtime updated** to address Java4Shell (CVE-2026-114938), an OpenJDK Base64 decoder flaw
+  affecting Java 17.0.6 and later. Installers now bundle Temurin 21.0.13.1 or newer, and the release build
+  fails if the JDK is older.
+
 ## [1.31.1] - 2026-12-04
 
 ### Changed

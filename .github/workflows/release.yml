@@ -52,6 +52,20 @@ jobs:
           java-version: '21'
           cache: maven
 
+      # Java4Shell (CVE-2026-114938): fixed in 21.0.13.1. jpackage bundles this JDK's runtime into the
+      # installer, so refuse to build with anything older.
+      - name: Verify JDK includes the Java4Shell fix
+        shell: bash
+        run: |
+          V=$(java -XshowSettings:properties -version 2>&1 | sed -n 's/^ *java.version = //p' | head -1)
+          echo "Bundled JDK version: $V"
+          MIN="21.0.13.1"
+          if [ "$(printf '%s
+%s
+' "$MIN" "$V" | sort -V | head -1)" != "$MIN" ]; then
+            echo "::error::JDK $V is older than $MIN (Java4Shell, CVE-2026-114938)"; exit 1
+          fi
+
       - name: Determine app version
         id: ver
         shell: bash
