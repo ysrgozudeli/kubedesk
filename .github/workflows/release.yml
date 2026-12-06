@@ -60,9 +60,7 @@ jobs:
           V=$(java -XshowSettings:properties -version 2>&1 | sed -n 's/^ *java.version = //p' | head -1)
           echo "Bundled JDK version: $V"
           MIN="21.0.13.1"
-          if [ "$(printf '%s
-%s
-' "$MIN" "$V" | sort -V | head -1)" != "$MIN" ]; then
+          if [ "$(printf '%s\n' "$MIN" "$V" | sort -V | head -1)" != "$MIN" ]; then
             echo "::error::JDK $V is older than $MIN (Java4Shell, CVE-2026-114938)"; exit 1
           fi
 
