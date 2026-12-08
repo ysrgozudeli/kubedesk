@@ -3,6 +3,12 @@
 All notable changes to KubeDesk are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.31.3] - 2026-12-08
+
+### Fixed
+- **Clusters using EC client keys** (k3s/k3d, some kind and Rancher Desktop setups) failed to connect with
+  "JcaPEMKeyConverter is provided by BouncyCastle". BouncyCastle is now bundled.
+
 ## [1.31.2] - 2026-12-05
 
 ### Security
