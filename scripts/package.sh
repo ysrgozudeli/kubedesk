@@ -72,7 +72,7 @@ fi
 
 # Linux installers get a desktop entry.
 case "$TYPE" in
-  deb|rpm) ARGS+=(--linux-shortcut) ;;
+  deb|rpm) ARGS+=(--linux-shortcut --resource-dir scripts/linux-resources) ;;
 esac
 
 echo "==> Running jpackage ($TYPE)..."

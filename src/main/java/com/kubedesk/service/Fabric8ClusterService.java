@@ -3639,6 +3639,11 @@ public class Fabric8ClusterService implements ClusterService {
             } else {
                 config = Config.autoConfigure(context);
             }
+            // A firewall that silently drops packets would otherwise leave calls hanging on the library
+            // defaults plus retry backoff. Connect gets 60s, slow lists up to 30s, retry once.
+            config.setConnectionTimeout(60_000);
+            config.setRequestTimeout(30_000);
+            config.setRequestRetryBackoffLimit(1);
             return new KubernetesClientBuilder().withConfig(config).build();
         } catch (Exception e) {
             throw new ClusterException("Could not build client for context '" + context + "': "
