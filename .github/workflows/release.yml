@@ -70,6 +70,12 @@ jobs:
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             V="${GITHUB_REF#refs/tags/v}"
+            # The app reports pom.xml's version (via version.properties) to the update checker. If it
+            # differs from the tag, installed users get offered this same release forever.
+            POM_V=$(mvn -B -q help:evaluate -Dexpression=project.version -DforceStdout)
+            if [ "$POM_V" != "$V" ]; then
+              echo "::error::pom.xml version ($POM_V) does not match tag v$V. Bump pom.xml before tagging."; exit 1
+            fi
           else
             V="0.1.0"
           fi

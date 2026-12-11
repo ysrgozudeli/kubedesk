@@ -3,6 +3,21 @@
 All notable changes to KubeDesk are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.31.5] - 2026-12-11
+
+### Fixed
+- **Update prompt never went away after installing 1.31.4.** The 1.31.4 build still reported itself as
+  1.31.3, so the update check kept offering 1.31.4. The release build now fails if the app version and the
+  release tag disagree.
+
+## [1.31.4] - 2026-12-09
+
+### Fixed
+- **Linux taskbar icon**: the desktop entry now sets `StartupWMClass`, so the running window groups under
+  the KubeDesk icon.
+- **Unreachable clusters no longer hang**: explicit connect (60s) and request (30s) timeouts, with a single
+  retry.
+
 ## [1.31.3] - 2026-12-08
 
 ### Fixed
