@@ -34,6 +34,12 @@ echo "==> Staging jar..."
 rm -rf staging dist
 mkdir -p staging
 cp target/kubedesk.jar staging/
+# This platform's pty4j native files (the kubectl console's Terminal mode), trimmed by the pom's os-* profile.
+# Unpacking from the jar drops the exec bit, which macOS's spawn helper needs.
+if [ -d target/native ]; then
+  cp -R target/native staging/
+  find staging/native -name 'pty4j-unix-spawn-helper' -exec chmod +x {} \;
+fi
 
 ARGS=(
   --type "$TYPE"

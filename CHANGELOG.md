@@ -3,6 +3,26 @@
 All notable changes to KubeDesk are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.32.0] - 2026-12-27
+
+### Added
+- **Terminal mode in the kubectl console.** A **Command / Terminal** switch in the console header. Terminal
+  mode is a real shell on your machine (PowerShell on Windows, your login shell on macOS/Linux), so
+  `kubectl edit`, `exec -it`, tab completion and TUIs like k9s work. Plain `kubectl` there still follows
+  the context and namespace selected in KubeDesk, live, without changing your kubeconfig. **↻ Restart**
+  starts a fresh shell. On Windows it needs Windows 10 1809 or later; Command mode works everywhere.
+
+### Changed
+- **The kubectl console's output uses the same terminal as the pod Shell tab**: colours render, text can
+  be selected with the mouse and copied with Ctrl+C, and a new **Copy** button copies everything. Long lines
+  now wrap instead of scrolling sideways.
+- The pod Shell tab, the detached shell window and the console now share one terminal component.
+- Installers are about 4 MB larger (the terminal library), with only each platform's native files included.
+
+### Fixed
+- **Copy in the pod Shell tab** now copies the terminal's final screen after the session has closed, instead
+  of an empty text.
+
 ## [1.31.5] - 2026-12-11
 
 ### Fixed

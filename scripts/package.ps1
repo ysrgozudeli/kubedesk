@@ -37,6 +37,8 @@ Write-Host "==> Staging jar..." -ForegroundColor Cyan
 Remove-Item -Recurse -Force staging, dist -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force staging | Out-Null
 Copy-Item target\kubedesk.jar staging\
+# This platform's pty4j native files (the kubectl console's Terminal mode), trimmed by the pom's os-* profile.
+if (Test-Path target\native) { Copy-Item -Recurse target\native staging\ }
 
 $jpArgs = @(
     "--type", $Type,

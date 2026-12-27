@@ -13,16 +13,12 @@ import javafx.scene.Scene;
 import javafx.scene.control.*;
 import javafx.scene.input.Clipboard;
 import javafx.scene.input.ClipboardContent;
-import javafx.scene.input.KeyCode;
-import javafx.scene.input.KeyEvent;
 import javafx.scene.layout.FlowPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
-import javafx.util.Duration;
 
-import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -43,7 +39,7 @@ public final class ShellWindow implements OpenWindows.Handle {
     private final ComboBox<String> containerBox = new ComboBox<>();
     private final Button connectBtn = new Button("Connect");
     private final Label statusLabel = new Label("Disconnected");
-    private TerminalGrid terminal;
+    private TerminalView terminal;
     private TextArea consoleArea;
     private TextField consoleInput;
     private final ToggleGroup modeGroup = new ToggleGroup();
@@ -52,7 +48,7 @@ public final class ShellWindow implements OpenWindows.Handle {
 
     private ExecSession execSession;
     private final ExecutorService pool = Executors.newSingleThreadExecutor();
-    private Scene scene;
+
     private boolean ttyView = true; // which view is showing (also routes output that arrives before connect finishes)
     /** True when the remote side (pod) closed the session, as opposed to the user clicking Disconnect. */
     private boolean remoteClosed;
@@ -107,11 +103,9 @@ public final class ShellWindow implements OpenWindows.Handle {
         controls.setPadding(new Insets(8, 12, 8, 12));
 
         // TTY terminal
-        terminal = new TerminalGrid();
+        // Keys, paste and resizes reach the session once it's attached as the view's backend.
+        terminal = new TerminalView();
         VBox.setVgrow(terminal, Priority.ALWAYS);
-        terminal.setFocusTraversable(true);
-        terminal.setOnGridResize((c, r) -> sendResize());
-        terminal.setOnPaste(txt -> { if (execSession != null) execSession.sendRaw(txt.getBytes(StandardCharsets.UTF_8)); });
 
         // Console area
         consoleArea = new TextArea();
@@ -132,7 +126,7 @@ public final class ShellWindow implements OpenWindows.Handle {
         VBox root = new VBox(controls, content);
         root.getStyleClass().add("root-pane");
 
-        scene = new Scene(root, 900, 560);
+        Scene scene = new Scene(root, 900, 560);
         var css = getClass().getResource("/styles/app.css");
         if (css != null) {
             scene.getStylesheets().add(css.toExternalForm());
@@ -146,18 +140,6 @@ public final class ShellWindow implements OpenWindows.Handle {
         stage.setOnHidden(e -> {
             registry.unregister(this);
             shutdown();
-        });
-
-        // Key capture for TTY
-        scene.addEventFilter(KeyEvent.KEY_PRESSED, e -> {
-            if (execSession != null && execSession.isTty() && terminalFocused()) {
-                forwardKey(e);
-            }
-        });
-        scene.addEventFilter(KeyEvent.KEY_TYPED, e -> {
-            if (execSession != null && execSession.isTty() && terminalFocused()) {
-                forwardTyped(e);
-            }
         });
 
         // Populate container list
@@ -206,17 +188,6 @@ public final class ShellWindow implements OpenWindows.Handle {
         state.set(s);
     }
 
-    private boolean terminalFocused() {
-        if (terminal == null || scene == null) return false;
-        javafx.scene.Node focus = scene.getFocusOwner();
-        javafx.scene.Node n = focus;
-        while (n != null) {
-            if (n == terminal) return true;
-            n = n.getParent();
-        }
-        return false;
-    }
-
     private void toggle() {
         if (execSession != null) {
             closeSession();
@@ -241,7 +212,7 @@ public final class ShellWindow implements OpenWindows.Handle {
         boolean tty = ttyRadio.isSelected();
         showView(tty); // visible before connecting so the shell's first prompt isn't lost
         if (tty) {
-            terminal.write("\u001bc\u001b[3J"); // fresh screen for a new session
+            terminal.reset(); // fresh screen for a new session
         }
         connectBtn.setDisable(true);
         statusLabel.setText("Connecting…");
@@ -267,8 +238,8 @@ public final class ShellWindow implements OpenWindows.Handle {
             connectBtn.setText("Disconnect");
             statusLabel.setText("Connected (" + session.shell() + ")");
             if (session.isTty()) {
+                terminal.setBackend(TerminalView.TerminalBackend.of(session));
                 terminal.requestFocus();
-                sendResize();
             } else {
                 consoleArea.appendText("Connected. Type a command below.\n");
                 consoleInput.setDisable(false);
@@ -285,6 +256,7 @@ public final class ShellWindow implements OpenWindows.Handle {
 
     private void closeSession() {
         if (execSession != null) {
+            terminal.setBackend(null);
             try { execSession.close(); } catch (Exception ignored) {}
             setState(remoteClosed ? OpenWindows.State.ENDED : OpenWindows.State.IDLE);
             execSession = null;
@@ -329,22 +301,6 @@ public final class ShellWindow implements OpenWindows.Handle {
         consoleInput.clear();
     }
 
-    private void sendResize() {
-        if (execSession == null || !execSession.isTty() || terminal == null) return;
-        execSession.resize(terminal.getCols(), terminal.getRows());
-    }
-
-    private void forwardKey(KeyEvent e) {
-        if (execSession != null && execSession.isTty()) {
-            terminal.handleKeyPressed(e, execSession::sendRaw);
-        }
-    }
-
-    private void forwardTyped(KeyEvent e) {
-        if (execSession != null && execSession.isTty()) {
-            terminal.handleKeyTyped(e, execSession::sendRaw);
-        }
-    }
     /** Close the window and free resources. */
     public void shutdown() {
         closeSession();

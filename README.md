@@ -167,12 +167,17 @@ Prefer to build it yourself? See [Build from source](#-build-from-source).
   **Simple** mode.
 - **Port-forwarding** — open a tunnel to a pod port at `localhost:<port>`; a toolbar manager lists
   active tunnels (Copy / Open / Stop). Tunnels are persisted and offered for restore on next launch.
-- **Embedded kubectl console** (☰ menu, or **Ctrl/Cmd+K**) — a terminal drawer that runs *your own*
-  `kubectl` with the active context/namespace/kubeconfig auto-injected. Live streaming output with a
-  **Stop** button, **↑/↓** history, and shell pipes/redirects (`| grep`, `| jq`, `> file`). A
-  command-runner, not a full TTY (use the pod **Shell** tab for `exec -it`). It's the only feature that
-  uses a local kubectl — and it resolves one next to the app or via `KUBEDESK_KUBECTL`, so it works even
-  when kubectl isn't on your PATH.
+- **Embedded kubectl console** (☰ menu, or **Ctrl/Cmd+K**) — a terminal drawer with two modes:
+  - **Command** — runs *your own* `kubectl` with the active context/namespace/kubeconfig auto-injected.
+    Live streaming output (with colours, mouse selection and Copy), a **Stop** button, **↑/↓** history,
+    and shell pipes/redirects (`| findstr`, `| jq`, `> file`).
+  - **Terminal** — a real shell on your machine (PowerShell on Windows, your login shell on macOS/Linux),
+    so `kubectl edit`, `exec -it`, tab completion and TUIs like k9s work. Plain `kubectl` still follows the
+    context and namespace selected in KubeDesk, live, without changing your kubeconfig. Needs Windows 10
+    1809 or later on Windows.
+
+  It's the only feature that uses a local kubectl — and it resolves one next to the app or via
+  `KUBEDESK_KUBECTL`, so it works even when kubectl isn't on your PATH.
 
 ### Preferences & updates
 - **Persisted** across restarts (`~/.kubedesk/prefs.json`): custom kube.conf path, last context and

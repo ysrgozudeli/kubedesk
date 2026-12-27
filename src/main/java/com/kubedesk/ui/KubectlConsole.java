@@ -5,7 +5,6 @@ import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
-import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
 import javafx.scene.input.KeyCode;
 import javafx.scene.layout.HBox;
@@ -37,10 +36,19 @@ import java.util.function.Supplier;
  * auto-injected on every command (along with KubeDesk's active {@code --kubeconfig}), so what you run
  * here always matches what you see in the UI — change the namespace dropdown and the console follows.
  *
- * <p>This is a <b>command-runner, not a full TTY</b>: interactive commands that need a pseudo-terminal
- * ({@code kubectl edit}, {@code exec -it}, curses TUIs) won't render — use the pod <b>Shell</b> tab for
- * interactive exec. Commands run through the system shell ({@code cmd /c} / {@code sh -c}) so pipes and
- * redirects ({@code | grep}, {@code | jq}, {@code > file}) work as they do in a normal terminal.
+ * <p>Output is shown in a read-only {@link TerminalView} (the same terminal component as the pod Shell
+ * tab), so colour codes render and text can be selected and copied.
+ *
+ * <p>Two modes:
+ * <ul>
+ *   <li><b>Command</b> (default) — a command-runner, not a TTY: you type kubectl arguments in the input
+ *       line and the output streams above. Commands run through the system shell ({@code cmd /c} /
+ *       {@code sh -c}) so pipes and redirects work. Interactive commands ({@code edit}, {@code exec -it},
+ *       TUIs) don't work here.</li>
+ *   <li><b>Terminal</b> — a real shell on this machine in a pseudo-terminal ({@link LocalShell}), so
+ *       interactive commands do work. Its {@code KUBECONFIG} goes through a {@link KubeconfigOverlay}, so
+ *       plain {@code kubectl} still follows KubeDesk's context and namespace, live.</li>
+ * </ul>
  *
  * <p>All of this uses the user's kubectl and their own credentials — no more privileged than the
  * terminal they'd otherwise alt-tab to. The value is purely that it's context-aware and in-app.
@@ -61,16 +69,43 @@ public class KubectlConsole extends VBox {
     private final Supplier<String> namespace;
 
     private final Label header = new Label();
-    private final TextArea output = new TextArea();
+    private final TerminalView output = new TerminalView();
     private final TextField input = new TextField();
     private final Button runBtn = new Button("Run");
     private final Button stopBtn = new Button("Stop");
+    private final Button copyBtn = new Button("Copy");
     private final Button clearBtn = new Button("Clear");
     private final Button closeBtn = new Button("✕");
     // A one-click tip shown in the header row while a (Windows) command pipes into `grep`, which cmd.exe
     // doesn't have. Clicking it rewrites `grep [-i]` → `findstr /i` in the input.
     private final Button grepHint = new Button("💡 grep → findstr /i");
     private Runnable onClose = () -> { };
+
+    // --- Terminal mode -------------------------------------------------------------------------
+    private final javafx.scene.control.ToggleGroup modeGroup = new javafx.scene.control.ToggleGroup();
+    private final javafx.scene.control.RadioButton commandRadio = new javafx.scene.control.RadioButton("Command");
+    private final javafx.scene.control.RadioButton terminalRadio = new javafx.scene.control.RadioButton("Terminal");
+    private final TerminalView terminal = new TerminalView();
+    private final Button restartBtn = new Button("↻ Restart");
+    private HBox inputBar;
+    private LocalShell localShell;
+    private KubeconfigOverlay overlay;
+    /** The kubeconfig the running shell's KUBECONFIG was built from (it can't change under a live shell). */
+    private File shellKubeconfig;
+    /** Re-targets the overlay when the UI's context/namespace changes, while a shell is running. */
+    private javafx.animation.Timeline targetWatch;
+    private final ConcurrentLinkedQueue<String> termPending = new ConcurrentLinkedQueue<>();
+    private final AtomicBoolean termFlushScheduled = new AtomicBoolean(false);
+    /** A kubectl found next to the app (or via override), put first on the shell's PATH; may be null. */
+    private final File bundledKubectl;
+
+    // SGR colour codes for the console's own lines (echoed command, notices, errors), so they stand out
+    // from kubectl's output.
+    private static final String ESC = "\u001b[";
+    private static final String CMD = ESC + "1;36m";  // bold cyan
+    private static final String DIM = ESC + "90m";    // grey
+    private static final String ERR = ESC + "33m";    // yellow
+    private static final String RESET = ESC + "0m";
 
     /** Matches a standalone `grep` token (not `pgrep`, not `grepped`), case-insensitively. */
     private static final java.util.regex.Pattern GREP =
@@ -81,11 +116,10 @@ public class KubectlConsole extends VBox {
     private int historyIndex = 0;
 
     // Output batching: streamed lines are queued off the FX thread and flushed in coalesced bursts, so a
-    // chatty `logs -f`/`get -w` can't flood the FX event queue (one flush in flight at most). The view is
-    // also capped so an endless follow can't grow the TextArea without bound.
+    // chatty `logs -f`/`get -w` can't flood the FX event queue (one flush in flight at most). The terminal's
+    // own scrollback limit keeps an endless follow from growing without bound.
     private final ConcurrentLinkedQueue<String> pending = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean flushScheduled = new AtomicBoolean(false);
-    private static final int MAX_OUTPUT_CHARS = 200_000;
 
     private final ExecutorService pool = Executors.newCachedThreadPool(daemon());
     private volatile Process current;
@@ -109,6 +143,7 @@ public class KubectlConsole extends VBox {
         this.context = context;
         this.namespace = namespace;
         File bundled = findBundledKubectl();
+        this.bundledKubectl = bundled;
         this.kubectlCmd = bundled != null ? quote(bundled.getAbsolutePath()) : "kubectl";
         this.kubectlSource = bundled != null ? bundled.getAbsolutePath() : "PATH";
         build();
@@ -156,7 +191,7 @@ public class KubectlConsole extends VBox {
     }
 
     /** The directory the app runs from: the jar's folder in production, or the classes dir in dev. */
-    private static File appDir() {
+    static File appDir() {
         try {
             java.security.CodeSource cs = KubectlConsole.class.getProtectionDomain().getCodeSource();
             if (cs == null || cs.getLocation() == null) {
@@ -176,7 +211,11 @@ public class KubectlConsole extends VBox {
         Region hspacer = new Region();
         HBox.setHgrow(hspacer, Priority.ALWAYS);
         clearBtn.getStyleClass().add("icon-button");
-        clearBtn.setOnAction(e -> output.clear());
+        clearBtn.setOnAction(e -> clearActive());
+        copyBtn.getStyleClass().add("icon-button");
+        copyBtn.setTooltip(new javafx.scene.control.Tooltip("Copy all console output to the clipboard "
+                + "(or select text with the mouse and press Ctrl+C)"));
+        copyBtn.setOnAction(e -> copyAll());
         closeBtn.getStyleClass().add("icon-button");
         closeBtn.setTooltip(new javafx.scene.control.Tooltip("Close the console"));
         closeBtn.setOnAction(e -> onClose.run());
@@ -188,14 +227,35 @@ public class KubectlConsole extends VBox {
         grepHint.setVisible(false);
         grepHint.setManaged(false);
 
-        HBox headerBar = new HBox(10, header, hspacer, grepHint, clearBtn, closeBtn);
+        commandRadio.setToggleGroup(modeGroup);
+        terminalRadio.setToggleGroup(modeGroup);
+        commandRadio.setSelected(true);
+        commandRadio.setTooltip(new javafx.scene.control.Tooltip("Type kubectl arguments in the line below. "
+                + "Context & namespace are added for you. Interactive commands (edit, exec -it) don't work here."));
+        terminalRadio.setTooltip(new javafx.scene.control.Tooltip("A real shell on this machine: edit, exec -it, "
+                + "tab completion and TUIs work. Plain kubectl follows KubeDesk's context & namespace."));
+        modeGroup.selectedToggleProperty().addListener((o, a, b) -> {
+            if (b != null) {
+                setTerminalMode(b == terminalRadio);
+            } else if (a != null) {
+                a.setSelected(true); // keep one mode selected
+            }
+        });
+        HBox modeBox = new HBox(8, commandRadio, terminalRadio);
+        modeBox.setAlignment(Pos.CENTER_LEFT);
+
+        restartBtn.getStyleClass().add("icon-button");
+        restartBtn.setTooltip(new javafx.scene.control.Tooltip("End this shell and start a fresh one"));
+        restartBtn.setOnAction(e -> restartShell());
+        restartBtn.setVisible(false);
+        restartBtn.setManaged(false);
+
+        HBox headerBar = new HBox(10, modeBox, header, hspacer, grepHint, restartBtn, copyBtn, clearBtn, closeBtn);
         headerBar.setAlignment(Pos.CENTER_LEFT);
         headerBar.setPadding(new Insets(6, 12, 6, 12));
         headerBar.getStyleClass().add("console-header");
 
-        output.setEditable(false);
-        output.setWrapText(false);
-        output.getStyleClass().addAll("yaml-area", "logs-area");
+        // Read-only terminal (no backend): renders ANSI colours, mouse selection + copy, scrollback.
         VBox.setVgrow(output, Priority.ALWAYS);
 
         Label prompt = new Label("kubectl ▸");
@@ -220,12 +280,170 @@ public class KubectlConsole extends VBox {
         stopBtn.setOnAction(e -> stop());
         stopBtn.setDisable(true);
 
-        HBox inputBar = new HBox(8, prompt, input, runBtn, stopBtn);
+        inputBar = new HBox(8, prompt, input, runBtn, stopBtn);
         inputBar.setAlignment(Pos.CENTER_LEFT);
         inputBar.setPadding(new Insets(8, 12, 8, 12));
 
-        getChildren().addAll(headerBar, output, inputBar);
+        VBox.setVgrow(terminal, Priority.ALWAYS);
+        terminal.setVisible(false);
+        terminal.setManaged(false);
+
+        getChildren().addAll(headerBar, output, terminal, inputBar);
         applyEnablement(false);
+    }
+
+    // --- Terminal mode ------------------------------------------------------------------------
+
+    private boolean terminalMode() {
+        return terminalRadio.isSelected();
+    }
+
+    /** Swap between the Command view (output + input line) and the Terminal view. The shell keeps running. */
+    private void setTerminalMode(boolean term) {
+        output.setVisible(!term);
+        output.setManaged(!term);
+        inputBar.setVisible(!term);
+        inputBar.setManaged(!term);
+        terminal.setVisible(term);
+        terminal.setManaged(term);
+        restartBtn.setVisible(term);
+        restartBtn.setManaged(term);
+        if (term) {
+            grepHint.setVisible(false);
+            grepHint.setManaged(false);
+            if (localShell == null) {
+                startShell();
+            }
+            terminal.requestFocus();
+        } else {
+            updateGrepHint(input.getText());
+            if (ready) {
+                input.requestFocus();
+            }
+        }
+        refreshHeader();
+    }
+
+    private void startShell() {
+        terminal.reset();
+        try {
+            if (overlay == null) {
+                overlay = new KubeconfigOverlay();
+            }
+            shellKubeconfig = kubeConfig.get();
+            overlay.write(shellKubeconfig, context.get(), namespace.get());
+
+            java.util.Map<String, String> env = new java.util.HashMap<>();
+            env.put("KUBECONFIG", shellKubeconfigPath());
+            if (bundledKubectl != null) {
+                env.put("PATH", bundledKubectl.getAbsoluteFile().getParent()); // prepended by LocalShell
+            }
+            LocalShell[] self = new LocalShell[1];
+            self[0] = LocalShell.start(env, terminal.getCols(), terminal.getRows(), this::termEnqueue,
+                    code -> Platform.runLater(() -> onShellExit(self[0], code)));
+            localShell = self[0];
+            terminal.setBackend(localShell);
+            startTargetWatch();
+        } catch (Throwable t) { // IOException, or UnsatisfiedLinkError if the native library can't load
+            localShell = null;
+            terminal.writeLines(ERR + "Couldn't start a local terminal: " + t + RESET + "\n"
+                    + DIM + "Command mode still works. On Windows, Terminal mode needs Windows 10 (1809) or later."
+                    + RESET + "\n");
+        }
+        refreshHeader();
+    }
+
+    /**
+     * The shell's KUBECONFIG: the overlay first (it wins for current-context/namespace), then the user's
+     * kubeconfig. If KubeDesk's file is the first of the user's own $KUBECONFIG list, keep the whole list.
+     */
+    private String shellKubeconfigPath() {
+        StringBuilder sb = new StringBuilder(overlay.path().toString());
+        String envList = System.getenv("KUBECONFIG");
+        if (shellKubeconfig != null) {
+            String active = shellKubeconfig.getAbsolutePath();
+            String first = envList == null ? "" : envList.split(java.util.regex.Pattern.quote(File.pathSeparator))[0].trim();
+            boolean sameAsEnv = !first.isEmpty() && new File(first).getAbsolutePath().equals(active);
+            sb.append(File.pathSeparator).append(sameAsEnv ? envList : active);
+        } else if (envList != null && !envList.isBlank()) {
+            sb.append(File.pathSeparator).append(envList);
+        }
+        return sb.toString();
+    }
+
+    private void onShellExit(LocalShell shell, int code) {
+        if (shell != localShell) {
+            return; // an older shell we already replaced (Restart)
+        }
+        localShell = null;
+        terminal.setBackend(null);
+        stopTargetWatch();
+        terminal.write("\r\n" + DIM + "[shell exited" + (code != 0 ? " with code " + code : "")
+                + " — click ↻ Restart for a new one]" + RESET + "\r\n");
+        refreshHeader();
+    }
+
+    private void restartShell() {
+        LocalShell old = localShell;
+        localShell = null; // so its exit callback is ignored
+        terminal.setBackend(null);
+        if (old != null) {
+            old.close();
+        }
+        startShell();
+        terminal.requestFocus();
+    }
+
+    /** Queue shell output and flush it to the terminal in coalesced bursts (as Command mode does). */
+    private void termEnqueue(String text) {
+        termPending.add(text);
+        if (termFlushScheduled.compareAndSet(false, true)) {
+            Platform.runLater(() -> {
+                termFlushScheduled.set(false);
+                StringBuilder sb = new StringBuilder();
+                String s;
+                while ((s = termPending.poll()) != null) {
+                    sb.append(s);
+                }
+                if (sb.length() > 0) {
+                    terminal.write(sb.toString());
+                }
+            });
+        }
+    }
+
+    /** While a shell runs, poll the UI's selection (cheap) and re-point the overlay when it changes. */
+    private void startTargetWatch() {
+        if (targetWatch == null) {
+            targetWatch = new javafx.animation.Timeline(new javafx.animation.KeyFrame(
+                    javafx.util.Duration.seconds(1), e -> retarget()));
+            targetWatch.setCycleCount(javafx.animation.Animation.INDEFINITE);
+        }
+        targetWatch.play();
+    }
+
+    private void stopTargetWatch() {
+        if (targetWatch != null) {
+            targetWatch.stop();
+        }
+    }
+
+    private void retarget() {
+        if (overlay != null && localShell != null) {
+            overlay.write(shellKubeconfig, context.get(), namespace.get()); // no-op when unchanged
+            refreshHeader();
+        }
+    }
+
+    private void clearActive() {
+        if (terminalMode()) {
+            terminal.reset();
+            if (localShell != null) {
+                localShell.sendRaw(new byte[]{0x0c}); // Ctrl+L: the shell (or vim/less) redraws its screen
+            }
+        } else {
+            output.reset();
+        }
     }
 
     /** Show the grep→findstr tip only on Windows, and only while the input actually contains `grep`. */
@@ -262,8 +480,9 @@ public class KubectlConsole extends VBox {
                 applyEnablement(false);
                 if (ready) {
                     String origin = "PATH".equals(kubectlSource) ? "" : " [" + kubectlSource + "]";
-                    output.appendText("kubectl " + kubectlVersion + " ready" + origin + ". "
-                            + "Type a kubectl command below (the context & namespace are applied for you).\n\n");
+                    print(DIM + "kubectl " + kubectlVersion + " ready" + origin + ". "
+                            + "Type a kubectl command below (the context & namespace are applied for you)."
+                            + RESET + "\n\n");
                 }
             });
         });
@@ -315,14 +534,13 @@ public class KubectlConsole extends VBox {
         historyIndex = history.size();
         input.clear();
 
-        output.appendText("$ kubectl " + args + "\n");
-        output.setScrollTop(Double.MAX_VALUE);
+        print(CMD + "$ kubectl " + args + RESET + "\n");
 
         Process p;
         try {
             p = shell(buildCommand(args)).start();
         } catch (Exception e) {
-            output.appendText("[failed to launch kubectl: " + e.getMessage() + "]\n\n");
+            print(ERR + "[failed to launch kubectl: " + e.getMessage() + "]" + RESET + "\n\n");
             return;
         }
         current = p;
@@ -382,7 +600,7 @@ public class KubectlConsole extends VBox {
                 Thread.currentThread().interrupt();
             }
             if (code != 0) {
-                pending.add("[exit " + code + "]\n");
+                pending.add(ERR + "[exit " + code + "]" + RESET + "\n");
             }
             pending.add("\n");
             Platform.runLater(() -> {
@@ -401,7 +619,7 @@ public class KubectlConsole extends VBox {
         }
     }
 
-    /** Drain all queued output into the view in one append, then cap and scroll. FX thread only. */
+    /** Drain all queued output into the view in one write, then scroll to it. FX thread only. */
     private void flush() {
         flushScheduled.set(false);
         StringBuilder batch = new StringBuilder();
@@ -412,12 +630,27 @@ public class KubectlConsole extends VBox {
         if (batch.length() == 0) {
             return;
         }
-        output.appendText(batch.toString());
-        int len = output.getLength();
-        if (len > MAX_OUTPUT_CHARS) {
-            output.deleteText(0, len - MAX_OUTPUT_CHARS); // keep only the most recent output
+        print(batch.toString());
+    }
+
+    /** Write pipe output (bare-LF lines, possibly with colour codes) to the terminal and follow it. */
+    private void print(String text) {
+        output.writeLines(text);
+        output.scrollToBottom();
+    }
+
+    private void copyAll() {
+        String text = (terminalMode() ? terminal : output).toText();
+        if (text == null || text.isBlank()) {
+            return;
         }
-        output.setScrollTop(Double.MAX_VALUE);
+        javafx.scene.input.ClipboardContent cc = new javafx.scene.input.ClipboardContent();
+        cc.putString(text);
+        javafx.scene.input.Clipboard.getSystemClipboard().setContent(cc);
+        copyBtn.setText("✓");
+        javafx.animation.PauseTransition pt = new javafx.animation.PauseTransition(javafx.util.Duration.seconds(1.2));
+        pt.setOnFinished(ev -> copyBtn.setText("Copy"));
+        pt.play();
     }
 
     /** Stop a running command (e.g. a {@code logs -f} / {@code get -w} that never ends). */
@@ -429,7 +662,7 @@ public class KubectlConsole extends VBox {
         // Through the shell, kubectl is a child of cmd/sh — kill the descendants too, not just the shell.
         p.descendants().forEach(ProcessHandle::destroy);
         p.destroy();
-        output.appendText("[stopped]\n");
+        print(ERR + "[stopped]" + RESET + "\n");
     }
 
     // --- helpers ----------------------------------------------------------------------------
@@ -442,23 +675,40 @@ public class KubectlConsole extends VBox {
     /** Called by the host when the drawer becomes visible: refresh the target line and focus the input. */
     public void onShown() {
         refreshHeader();
-        if (ready) {
+        if (terminalMode()) {
+            terminal.requestFocus();
+        } else if (ready) {
             input.requestFocus();
         }
     }
 
-    /** Destroy any running command and shut the pool down (called on app exit). */
+    /** Destroy any running command and the local shell, and shut the pool down (called on app exit). */
     public void shutdown() {
         Process p = current;
         if (p != null) {
             p.descendants().forEach(ProcessHandle::destroy);
             p.destroy();
         }
+        stopTargetWatch();
+        LocalShell shell = localShell;
+        localShell = null;
+        if (shell != null) {
+            shell.close();
+        }
+        if (overlay != null) {
+            overlay.close();
+        }
         pool.shutdownNow();
     }
 
     private void refreshHeader() {
-        if (!checked) {
+        if (terminalMode()) {
+            String what = localShell != null ? "⌨ " + localShell.shellName() : "⌨ no shell running";
+            File active = kubeConfig.get();
+            boolean kubeconfigChanged = localShell != null && active != null && !active.equals(shellKubeconfig);
+            header.setText(what + "     ·     " + targetLabel()
+                    + (kubeconfigChanged ? "     ⚠ kubeconfig changed — ↻ Restart to use it" : ""));
+        } else if (!checked) {
             header.setText("Checking for kubectl…");
         } else if (ready) {
             header.setText("⎈ kubectl " + kubectlVersion + "     ·     " + targetLabel());

@@ -349,7 +349,7 @@ public class MainView extends BorderPane {
     private final ToggleGroup shellModeGroup = new ToggleGroup();
     private final RadioButton shellTtyRadio = new RadioButton("Terminal");
     private final RadioButton shellConsoleRadio = new RadioButton("Simple");
-    private TerminalGrid shellTerminal; // lazily created on first TTY connect
+    private TerminalView shellTerminal; // lazily created on first TTY connect
     private boolean ttyConnecting;      // route early PTY output (the first prompt) to the terminal
     private Button shellCopyBtn;
     private ExecSession execSession;
@@ -2463,7 +2463,8 @@ public class MainView extends BorderPane {
         shellCopyBtn.getStyleClass().add("icon-button");
         shellCopyBtn.setTooltip(new Tooltip("Copy the terminal contents to the clipboard"));
         shellCopyBtn.setOnAction(e -> {
-            String text = (shellTtyMode() && shellTerminal != null)
+            // Copy whichever view is showing — the terminal's final screen stays copyable after it closes.
+            String text = (shellTerminal != null && shellTerminal.isVisible())
                     ? shellTerminal.toText()
                     : shellArea.getText();
             if (text != null && !text.isEmpty()) {
@@ -2497,8 +2498,8 @@ public class MainView extends BorderPane {
         shellArea.setWrapText(false);
         shellArea.getStyleClass().addAll("yaml-area", "logs-area");
         VBox.setVgrow(shellArea, Priority.ALWAYS);
-        // In TTY mode keystrokes are captured by scene-level filters (see installTtyKeyCapture) and the
-        // terminal grid reports its own size changes, which are forwarded to the PTY.
+        // In TTY mode the TerminalView takes over: it captures keystrokes and forwards paste and size
+        // changes to the PTY session attached as its backend.
 
         shellInput.setPromptText("Type a command and press Enter…");
         shellInput.getStyleClass().add("shell-input");
@@ -2520,21 +2521,8 @@ public class MainView extends BorderPane {
     private void showTerminal(boolean show) {
         if (show) {
             if (shellTerminal == null) {
-                // The grid sizes itself to the space it is given and reports every change.
-                shellTerminal = new TerminalGrid();
-                shellTerminal.setFocusTraversable(true);
-                shellTerminal.setOnGridResize((c, r) -> {
-                    ExecSession es = execSession;
-                    if (es != null && es.isTty()) {
-                        es.resize(c, r);
-                    }
-                });
-                shellTerminal.setOnPaste(txt -> {
-                    ExecSession es = execSession;
-                    if (es != null && es.isTty()) {
-                        es.sendRaw(txt.getBytes(StandardCharsets.UTF_8));
-                    }
-                });
+                // The grid sizes itself to the space it is given; keys/paste/resizes go to the backend.
+                shellTerminal = new TerminalView();
                 // Insert the terminal at the same position as shellArea in the parent VBox.
                 javafx.scene.layout.VBox parent = (javafx.scene.layout.VBox) shellArea.getParent();
                 int idx = parent.getChildren().indexOf(shellArea);
@@ -2553,34 +2541,6 @@ public class MainView extends BorderPane {
             }
             shellArea.setVisible(true);
             shellArea.setManaged(true);
-        }
-    }
-
-    /** Forward a key press (special keys, Ctrl combos, copy/paste) from the terminal to the PTY. */
-    private void forwardTtyKey(javafx.scene.input.KeyEvent e) {
-        ExecSession s = execSession;
-        if (s != null && s.isTty() && shellTerminal != null) {
-            shellTerminal.handleKeyPressed(e, s::sendRaw);
-        }
-    }
-
-    /** Forward printable characters (letters, digits, symbols, IME text) from KEY_TYPED events. */
-    private void forwardTtyTyped(javafx.scene.input.KeyEvent e) {
-        ExecSession s = execSession;
-        if (s != null && s.isTty() && shellTerminal != null) {
-            shellTerminal.handleKeyTyped(e, s::sendRaw);
-        }
-    }
-
-    /** Push the terminal's current size to the PTY so interactive apps lay out correctly. */
-    private void sendTtyResize() {
-        ExecSession s = execSession;
-        if (s == null || !s.isTty()) {
-            return;
-        }
-        if (shellTerminal != null && shellTerminal.isVisible()) {
-            // The grid owns its own size; the PTY must match it exactly.
-            s.resize(shellTerminal.getCols(), shellTerminal.getRows());
         }
     }
 
@@ -2624,7 +2584,7 @@ public class MainView extends BorderPane {
         ttyConnecting = wantTty;
         if (wantTty) {
             showTerminal(true); // so the shell's first prompt isn't lost while we finish connecting
-            shellTerminal.write("\u001bc\u001b[3J"); // fresh screen for the new session
+            shellTerminal.reset(); // fresh screen for the new session
         }
         Task<ExecSession> task = new Task<>() {
             @Override protected ExecSession call() {
@@ -2650,11 +2610,9 @@ public class MainView extends BorderPane {
                 shellArea.clear();
                 shellInput.setDisable(true);
                 shellScriptBtn.setDisable(true);
-                sendTtyResize();
-                installTtyKeyCapture();
-                if (shellTerminal != null) {
-                    shellTerminal.requestFocus();
-                }
+                // Attaching the session sends it the grid size and starts routing keys to it.
+                shellTerminal.setBackend(TerminalView.TerminalBackend.of(session));
+                shellTerminal.requestFocus();
             } else {
                 showTerminal(false);
                 shellArea.appendText("✓ Connected (" + session.shell() + "). There's no prompt in this console: "
@@ -2806,7 +2764,7 @@ public class MainView extends BorderPane {
             shellConnectBtn.setText("Connect");
             shellInput.setDisable(true);
             shellScriptBtn.setDisable(true);
-            removeTtyKeyCapture();
+            detachTerminalBackend();
         });
     }
 
@@ -2824,67 +2782,13 @@ public class MainView extends BorderPane {
         shellConnectBtn.setText("Connect");
         shellInput.setDisable(true);
         shellScriptBtn.setDisable(true);
-        removeTtyKeyCapture();
+        detachTerminalBackend();
     }
 
-    /**
-     * Install a scene-level key handler that forwards keystrokes to the PTY while the terminal
-     * has focus. A focused non-editable {@link TextArea} swallows KeyEvent without reliably
-     * delivering {@code setOnKeyPressed}, so we capture at the scene level (bubbling phase).
-     */
-    private void installTtyKeyCapture() {
-        javafx.scene.Scene scene = shellArea.getScene();
-        if (scene == null) {
-            return;
-        }
-        removeTtyKeyCapture();
-        // Capturing-phase filters run before the focused TextArea (or focus traversal / shortcuts)
-        // can swallow the event, and don't clobber any existing scene handlers.
-        ttyKeyScene = scene;
-        scene.addEventFilter(javafx.scene.input.KeyEvent.KEY_PRESSED, ttyPressedFilter);
-        scene.addEventFilter(javafx.scene.input.KeyEvent.KEY_TYPED, ttyTypedFilter);
-    }
-
-    private javafx.scene.Scene ttyKeyScene;
-    private final javafx.event.EventHandler<javafx.scene.input.KeyEvent> ttyPressedFilter = e -> {
-        // In TTY mode the TextArea is hidden; forward when the terminal (or any of its children)
-        // holds focus. We check the scene's focus owner to be safe.
-        if (shellTtyMode() && terminalFocused()) {
-            forwardTtyKey(e);
-        }
-    };
-    private final javafx.event.EventHandler<javafx.scene.input.KeyEvent> ttyTypedFilter = e -> {
-        if (shellTtyMode() && terminalFocused()) {
-            forwardTtyTyped(e);
-        }
-    };
-
-    /** True when the TTY terminal grid holds keyboard focus (or any descendant does). */
-    private boolean terminalFocused() {
-        if (shellTerminal == null || shellTerminal.getScene() == null) {
-            return false;
-        }
-        javafx.scene.Node focus = shellTerminal.getScene().getFocusOwner();
-        if (focus == null) {
-            return false;
-        }
-        // Walk up the parent chain: if any ancestor is the terminal, it's "focused".
-        javafx.scene.Node n = focus;
-        while (n != null) {
-            if (n == shellTerminal) {
-                return true;
-            }
-            n = n.getParent();
-        }
-        return false;
-    }
-
-    /** Remove the TTY key-capture filters installed by {@link #installTtyKeyCapture()}. */
-    private void removeTtyKeyCapture() {
-        if (ttyKeyScene != null) {
-            ttyKeyScene.removeEventFilter(javafx.scene.input.KeyEvent.KEY_PRESSED, ttyPressedFilter);
-            ttyKeyScene.removeEventFilter(javafx.scene.input.KeyEvent.KEY_TYPED, ttyTypedFilter);
-            ttyKeyScene = null;
+    /** Stop routing keys/paste/resizes to a session that's gone; the final screen stays visible. */
+    private void detachTerminalBackend() {
+        if (shellTerminal != null) {
+            shellTerminal.setBackend(null);
         }
     }
 

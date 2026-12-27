@@ -6,7 +6,7 @@
 
     <groupId>com.kubedesk</groupId>
     <artifactId>kubedesk</artifactId>
-    <version>1.31.5</version>
+    <version>1.32.0</version>
     <packaging>jar</packaging>
 
     <name>KubeDesk</name>
@@ -28,6 +28,13 @@
         <atlantafx.version>2.0.1</atlantafx.version>
         <fabric8.version>6.13.4</fabric8.version>
         <slf4j.version>2.0.13</slf4j.version>
+        <pty4j.version>0.14.0</pty4j.version>
+
+        <!-- Native files kept per platform (see the os-* profiles below). The defaults keep everything,
+             for a build on an OS without a profile. -->
+        <jna.native.include>com/sun/jna/**</jna.native.include>
+        <jna.native.include2>com/sun/jna/**</jna.native.include2>
+        <pty4j.native.includes>resources/com/pty4j/native/**</pty4j.native.includes>
     </properties>
 
     <dependencies>
@@ -75,6 +82,15 @@
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-simple</artifactId>
             <version>${slf4j.version}</version>
+        </dependency>
+
+        <!-- Local pseudo-terminal for the kubectl console's Terminal mode (pulls in JNA + kotlin-stdlib).
+             Its native files are NOT put in the fat jar: the package phase copies only this platform's
+             files to target/native/pty4j, which ships next to the jar (see LocalShell). -->
+        <dependency>
+            <groupId>org.jetbrains.pty4j</groupId>
+            <artifactId>pty4j</artifactId>
+            <version>${pty4j.version}</version>
         </dependency>
     </dependencies>
 
@@ -145,11 +161,103 @@
                                         <exclude>module-info.class</exclude>
                                     </excludes>
                                 </filter>
+                                <!-- pty4j natives ship outside the jar, trimmed per platform (below). -->
+                                <filter>
+                                    <artifact>org.jetbrains.pty4j:pty4j</artifact>
+                                    <excludes>
+                                        <exclude>resources/**</exclude>
+                                    </excludes>
+                                </filter>
+                                <!-- JNA bundles jnidispatch for ~25 OS/CPU combos; keep only this platform's. -->
+                                <filter>
+                                    <artifact>net.java.dev.jna:jna</artifact>
+                                    <includes>
+                                        <include>**/*.class</include>
+                                        <include>META-INF/**</include>
+                                        <include>${jna.native.include}</include>
+                                        <include>${jna.native.include2}</include>
+                                    </includes>
+                                </filter>
                             </filters>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <!-- Copy this platform's pty4j native files to target/native/pty4j/<os>/<arch>/. The package
+                 scripts ship that folder next to the jar, and LocalShell points pty4j at it. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <version>3.8.1</version>
+                <executions>
+                    <execution>
+                        <id>pty4j-natives</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>unpack</goal>
+                        </goals>
+                        <configuration>
+                            <artifactItems>
+                                <artifactItem>
+                                    <groupId>org.jetbrains.pty4j</groupId>
+                                    <artifactId>pty4j</artifactId>
+                                    <version>${pty4j.version}</version>
+                                    <outputDirectory>${project.build.directory}/native/pty4j</outputDirectory>
+                                    <includes>${pty4j.native.includes}</includes>
+                                    <fileMappers>
+                                        <org.codehaus.plexus.components.io.filemappers.RegExpFileMapper>
+                                            <pattern>^resources/com/pty4j/native/(.*)$</pattern>
+                                            <replacement>$1</replacement>
+                                        </org.codehaus.plexus.components.io.filemappers.RegExpFileMapper>
+                                    </fileMappers>
+                                </artifactItem>
+                            </artifactItems>
+                            <overWriteReleases>true</overWriteReleases>
                         </configuration>
                     </execution>
                 </executions>
             </plugin>
         </plugins>
     </build>
+
+    <!-- Per-platform native files. jpackage can't cross-build, so each installer is built on its own OS
+         and only needs that OS's natives (Windows x64, macOS, Linux x64/arm64). -->
+    <profiles>
+        <profile>
+            <id>os-windows</id>
+            <activation>
+                <os><family>windows</family></os>
+            </activation>
+            <properties>
+                <jna.native.include>com/sun/jna/win32-x86-64/**</jna.native.include>
+                <jna.native.include2>com/sun/jna/win32-aarch64/**</jna.native.include2>
+                <!-- Only win-helper.dll: the shell uses Windows' own ConPTY (kernel32), so the bundled
+                     conpty.dll/OpenConsole.exe and the legacy winpty files (~2.6 MB) aren't shipped. -->
+                <pty4j.native.includes>resources/com/pty4j/native/win/x86-64/win-helper.dll,resources/com/pty4j/native/win/aarch64/win-helper.dll</pty4j.native.includes>
+            </properties>
+        </profile>
+        <profile>
+            <id>os-mac</id>
+            <activation>
+                <os><family>mac</family></os>
+            </activation>
+            <properties>
+                <jna.native.include>com/sun/jna/darwin-aarch64/**</jna.native.include>
+                <jna.native.include2>com/sun/jna/darwin-x86-64/**</jna.native.include2>
+                <pty4j.native.includes>resources/com/pty4j/native/darwin/**</pty4j.native.includes>
+            </properties>
+        </profile>
+        <profile>
+            <id>os-linux</id>
+            <activation>
+                <os><name>Linux</name></os>
+            </activation>
+            <properties>
+                <jna.native.include>com/sun/jna/linux-x86-64/**</jna.native.include>
+                <jna.native.include2>com/sun/jna/linux-aarch64/**</jna.native.include2>
+                <pty4j.native.includes>resources/com/pty4j/native/linux/x86-64/**,resources/com/pty4j/native/linux/aarch64/**</pty4j.native.includes>
+            </properties>
+        </profile>
+    </profiles>
 </project>
